@@ -65,6 +65,8 @@ scripts/lw.py           command line: dump, diff, check, ramp, vol, cam, voir
 scripts/analyse.py      summary.json, printed summary, PNG plot
 scripts/camera.py       MJPEG stream and the drone's ping under it
 scripts/bench_vision.py detector cost on this machine, separate environment
+scripts/vision.py       passive vision: obstacles and a followed person, no drone
+scripts/mission.py      decision, state machine, simulated drone and scenarios
 data/baseline/          firmware state captured before flashing
 data/runs/<stamp>/      one folder per run: CSVs, run.txt, summary.json
 data/bench/             detector measurements, one JSON per run

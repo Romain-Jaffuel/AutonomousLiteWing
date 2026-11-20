@@ -25,3 +25,9 @@ __pycache__/
 
 # clone du fork cflib, depot tiers avec son propre .git
 crazyflie-clients-python/
+
+# sorties de vision : images de la webcam, locales
+data/vision/
+*.rrd
+data/simu/
+data/calib/*.png
