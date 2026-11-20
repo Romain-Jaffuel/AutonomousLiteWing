@@ -1,0 +1,31 @@
+{
+  "machine": {
+    "os": "Windows-10-10.0.26300-SP0",
+    "python": "3.11.9",
+    "processeur": "Intel(R) Core(TM) Ultra 5 125U",
+    "coeurs": 14,
+    "secteur": "non"
+  },
+  "modele": "yolo26n.pt",
+  "taille": 320,
+  "duree_s": 30.0,
+  "resultats": {
+    "ov:npu": {
+      "images": 2889,
+      "ms_median": 10.17,
+      "ms_p95": 12.37,
+      "fps_median": 98.4,
+      "fps_par_tranche": [
+        98.4
+      ],
+      "perte_fin_pct": 0.0,
+      "en_fond": {
+        "modele": "yolo26n-depth.pt@ov:gpu",
+        "fps": 31.5
+      },
+      "execute_sur": [
+        "NPU"
+      ]
+    }
+  }
+}

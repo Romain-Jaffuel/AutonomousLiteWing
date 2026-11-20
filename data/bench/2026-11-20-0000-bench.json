@@ -1,0 +1,53 @@
+{
+  "machine": {
+    "os": "Windows-10-10.0.26300-SP0",
+    "python": "3.11.9",
+    "processeur": "Intel(R) Core(TM) Ultra 5 125U",
+    "coeurs": 14,
+    "secteur": "non"
+  },
+  "modele": "yolo26n-depth.pt",
+  "taille": 320,
+  "duree_s": 20.0,
+  "resultats": {
+    "ov:cpu": {
+      "images": 388,
+      "ms_median": 47.85,
+      "ms_p95": 71.64,
+      "fps_median": 20.9,
+      "fps_par_tranche": [
+        20.9
+      ],
+      "perte_fin_pct": 0.0,
+      "execute_sur": [
+        "CPU"
+      ]
+    },
+    "ov:gpu": {
+      "images": 1009,
+      "ms_median": 19.98,
+      "ms_p95": 27.18,
+      "fps_median": 50.1,
+      "fps_par_tranche": [
+        50.1
+      ],
+      "perte_fin_pct": 0.0,
+      "execute_sur": [
+        "GPU.0"
+      ]
+    },
+    "ov:npu": {
+      "images": 1439,
+      "ms_median": 13.88,
+      "ms_p95": 17.22,
+      "fps_median": 72.1,
+      "fps_par_tranche": [
+        72.1
+      ],
+      "perte_fin_pct": 0.0,
+      "execute_sur": [
+        "NPU"
+      ]
+    }
+  }
+}

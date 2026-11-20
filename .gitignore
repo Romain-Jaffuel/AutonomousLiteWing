@@ -11,12 +11,17 @@ log_toc.txt
 
 # environnement virtuel 3.11, reconstructible depuis requirements.txt
 .venv/
+.venv-vision/
 venv/
 
 # cache de TOC cflib, regenere a chaque connexion
 cache/
 __pycache__/
 *.pyc
+
+# poids de modeles et exports : telechargeables, hors depot
+*.pt
+*_openvino_model/
 
 # clone du fork cflib, depot tiers avec son propre .git
 crazyflie-clients-python/

@@ -140,13 +140,18 @@ def resume(dossier):
             - min(r[f'm{i}'] for i in (1, 2, 3, 4)) for r in vol))
         dernier = etabli[-1]
         s['moteurs_au_pic'] = {f'm{i}': int(dernier[f'm{i}']) for i in (1, 2, 3, 4)}
+        s['moteurs_median'] = {f'm{i}': int(_mediane([r[f'm{i}'] for r in etabli]))
+                               for i in (1, 2, 3, 4)}
 
     # Optical flow. Zeros everywhere means the module is absent or blind.
     if flux:
-        sq = [r['squal'] for r in flux]
-        s['squal_median'] = round(_mediane(sq), 1)
+        s['squal_median'] = round(_mediane([r['squal'] for r in flux]), 1)
         s['flux_abs_max'] = round(max(max(abs(r['deltaX']), abs(r['deltaY']))
                                       for r in flux), 1)
+        if 'outlierCount' in flux[0]:
+            s['outliers_max'] = int(max(r['outlierCount'] for r in flux))
+        if 'std' in flux[0]:
+            s['flux_std_median'] = round(_mediane([r['std'] for r in flux]), 1)
         if s['squal_median'] == 0 and s['flux_abs_max'] == 0:
             s['drapeaux'].append('flux_aveugle')
     return s
@@ -176,7 +181,7 @@ def resumer(dossier):
 
     if 'ecart_median' in s:
         m = s['moteurs_au_pic']
-        print(f"  au pic  m1={m['m1']}  m2={m['m2']}  m3={m['m3']}  m4={m['m4']}")
+        print('  au pic  ' + '  '.join(f'{k}({POSITIONS[k]})={m[k]}' for k in m))
         print(f"  ecart median {s['ecart_median']}"
               f" (mini {s['ecart_mini']}, maxi {s['ecart_maxi']},"
               f" transitoire {s['ecart_transitoire']})")
@@ -206,10 +211,34 @@ def verdict_equilibrage(s):
                 f' (sous {safety.VBAT_VERDICT:.1f} V, non comparable)')
     e = s['ecart_median']
     if e > 6000:
-        return f'equilibrage : ecart important a {v:.2f} V, centre de gravite decale'
+        return (f'equilibrage : ecart important a {v:.2f} V, centre de gravite'
+                f' decale. {contrepoids(s)}')
     if e > 3000:
-        return f'equilibrage : ecart modere a {v:.2f} V'
+        return f'equilibrage : ecart modere a {v:.2f} V. {contrepoids(s)}'
     return f'equilibrage : correct a {v:.2f} V'
+
+
+# Motor layout seen from above, north being the USB-C port, clockwise.
+POSITIONS = {'m1': 'NE', 'm2': 'SE', 'm3': 'SO', 'm4': 'NO'}
+
+
+def contrepoids(s):
+    """The motors pushing hardest carry the heavy side: weight goes opposite."""
+    m = s.get('moteurs_median')
+    if not m:
+        return ''
+    nord = m['m1'] + m['m4'] - m['m2'] - m['m3']
+    est = m['m1'] + m['m2'] - m['m3'] - m['m4']
+    lourd = ''
+    if abs(nord) > abs(est) / 2:
+        lourd += 'N' if nord > 0 else 'S'
+    if abs(est) > abs(nord) / 2:
+        lourd += 'E' if est > 0 else 'O'
+    if not lourd:
+        # Opposite corners high together: a yaw torque, not the centre of mass.
+        return 'Ecart en diagonale : lacet, pas le centre de gravite'
+    oppose = lourd.translate(str.maketrans('NSEO', 'SNOE'))
+    return f'Cote lourd {lourd}, contrepoids vers {oppose}'
 
 
 def planche(dossier):
