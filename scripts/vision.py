@@ -42,39 +42,73 @@ class Source:
 
     def __init__(self, source, largeur, hauteur):
         src = int(source) if str(source).isdigit() else source
-        self.cap = cv2.VideoCapture(src, cv2.CAP_DSHOW) if isinstance(src, int) \
-            else cv2.VideoCapture(src)
-        if isinstance(src, int):
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, largeur)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, hauteur)
-        if not self.cap.isOpened():
-            raise RuntimeError(f'source {source} illisible')
+        self.cap, self.serie = None, None
+        if str(src).upper().startswith('COM'):
+            # The XIAO on its USB cable, frame by frame (firmware bench path).
+            import serial
+            self.serie = serial.Serial(src, 115200, timeout=1.0)
+        else:
+            self.cap = cv2.VideoCapture(src, cv2.CAP_DSHOW) if isinstance(src, int) \
+                else cv2.VideoCapture(src)
+            if isinstance(src, int):
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, largeur)
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, hauteur)
+            if not self.cap.isOpened():
+                raise RuntimeError(f'source {source} illisible')
         self.taille = (largeur, hauteur)
-        self.image, self.t, self.n, self.recues = None, 0.0, 0, 0
+        self.image, self.pleine, self.t, self.n, self.recues = None, None, 0.0, 0, 0
         self.verrou = threading.Lock()
         self.actif = True
         threading.Thread(target=self._lire, daemon=True).start()
 
+    def _image_serie(self):
+        """One frame over USB: ask with 'j', read 'JPG' + length + JPEG."""
+        s = self.serie
+        s.write(b'j')
+        tampon = b''
+        while not tampon.endswith(b'JPG'):           # skip boot or log text
+            c = s.read(1)
+            if not c:
+                return False, None
+            tampon = tampon[-2:] + c
+        n = int.from_bytes(s.read(4), 'little')
+        data = s.read(n) if 0 < n < 2_000_000 else b''
+        if len(data) != n or not n:
+            return False, None
+        img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+        return img is not None, img
+
     def _lire(self):
         while self.actif:
-            ok, img = self.cap.read()
+            ok, img = self._image_serie() if self.serie else self.cap.read()
             t = time.perf_counter()
             if not ok:
                 time.sleep(0.01)
                 continue
+            # Models work at the small size; the marker needs every pixel.
+            pleine = img
             if img.shape[1::-1] != self.taille:
                 img = cv2.resize(img, self.taille, interpolation=cv2.INTER_AREA)
             with self.verrou:
-                self.image, self.t, self.n = img, t, self.n + 1
+                self.image, self.pleine, self.t, self.n = img, pleine, t, self.n + 1
                 self.recues += 1
 
-    def derniere(self):
+    def derniere(self, pleine=False):
         with self.verrou:
-            return self.image, self.t, self.n
+            return (self.pleine if pleine else self.image), self.t, self.n
+
+    def les_deux(self):
+        """Working frame, full frame, time and number, all of one capture."""
+        with self.verrou:
+            return self.image, self.pleine, self.t, self.n
 
     def fermer(self):
         self.actif = False
-        self.cap.release()
+        if self.serie:
+            time.sleep(0.2)                         # let the reader thread finish
+            self.serie.close()
+        else:
+            self.cap.release()
 
 
 def secteurs(prof, seuil):
@@ -170,8 +204,9 @@ class Regle:
     is the scale, smoothed so one bad frame does not swing it.
     """
 
-    def __init__(self, optique, cote, echelle=1.0):
+    def __init__(self, optique, cote, echelle=1.0, largeur=320):
         self.K, self.dist = optique
+        self.largeur = largeur          # width the intrinsics were given for
         self.cote, self.echelle = cote, echelle
         self.det = cv2.aruco.ArucoDetector(
             cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50),
@@ -180,24 +215,37 @@ class Regle:
         self.objet = np.array([[-h, h, 0], [h, h, 0], [h, -h, 0], [-h, -h, 0]], np.float32)
 
     def mesurer(self, img, carte_brute):
-        """[(corners, true distance m)], updating the scale from them."""
+        """[(corners in depth-map pixels, true distance m)], updating the scale.
+
+        img may be larger than the depth map: at 320x240 a 15 cm marker is
+        unreadable beyond about 60 cm with this lens, at 640x480 it holds to
+        about 1.2 m. Intrinsics scale with the width, distortion does not.
+        """
         coins, ids, _ = self.det.detectMarkers(img)
+        K = self.K.copy()
+        K[:2] *= img.shape[1] / self.largeur
+        vers_carte = carte_brute.shape[1] / img.shape[1]
         vus = []
         for c in coins if ids is not None else []:
             c = c.reshape(4, 2)
-            ok, _, t = cv2.solvePnP(self.objet, c, self.K, self.dist,
+            ok, _, t = cv2.solvePnP(self.objet, c, K, self.dist,
                                     flags=cv2.SOLVEPNP_IPPE_SQUARE)
             if not ok:
                 continue
+            # z, along the optical axis, is what the depth map holds and sets
+            # the scale; the straight-line distance is what a tape measures.
+            # Off-centre they differ: 1.00 m at 20 deg reads 0.94 m in z.
             z = float(t[2, 0])
+            portee = float(np.linalg.norm(t))
             if not np.isfinite(z):
                 continue
+            c = c * vers_carte
             masque = np.zeros(carte_brute.shape, np.uint8)
             cv2.fillConvexPoly(masque, c.astype(np.int32), 1)
             brute = float(np.median(carte_brute[masque > 0])) if masque.any() else 0.0
             if z > 0.1 and brute > 0.05 and 0.2 < z / brute < 5.0:
                 self.echelle += 0.2 * (z / brute - self.echelle)
-            vus.append((c, z))
+            vus.append((c, portee))
         return vus
 
 
@@ -233,10 +281,11 @@ def calibrer(a, largeur, hauteur, n=15, coins=(9, 6)):
     print(f'calibration : montrer l echiquier sous {n} angles differents, q = quitter')
     try:
         while len(vues) < n:
-            img, _, _ = src.derniere()
+            img, _, _ = src.derniere(pleine=True)
             if img is None:
                 time.sleep(0.05)
                 continue
+            largeur, hauteur = img.shape[1], img.shape[0]
             gris = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
             ok, c = cv2.findChessboardCorners(gris, coins, cv2.CALIB_CB_FAST_CHECK)
             vue = img.copy()
@@ -452,7 +501,7 @@ def main():
                    help='facteur sur la profondeur : la metrique du modele suppose'
                         ' une optique qui n est pas la notre, a etalonner')
     p.add_argument('--camera', default='webcam', help='nom de la calibration (data/calib/)')
-    p.add_argument('--marqueur', type=float, default=0.18,
+    p.add_argument('--marqueur', type=float, default=0.15,
                    help='m, cote du carre noir du marqueur ArUco qui etalonne l echelle'
                         ' ; 0 = aucun. 18 cm (A4) porte a 2,5 m en 320x240, 10 cm a 1 m')
     p.add_argument('--calibrer', action='store_true',
@@ -472,7 +521,7 @@ def main():
         return calibrer(a, largeur, hauteur)
     reglages = mission.Reglages(seuil=a.seuil, suivi=a.suivi)
     optique = lire_optique(a.camera, largeur, hauteur)
-    regle = Regle(optique, a.marqueur, a.echelle) if a.marqueur else None
+    regle = Regle(optique, a.marqueur, a.echelle, largeur) if a.marqueur else None
     modeles = {}
     for cle, spec in (('det', a.detecteur), ('prof', a.profondeur)):
         nom, _, app = spec.partition('@')
@@ -521,7 +570,7 @@ def main():
             k = touche()
             if k == b'q' or (a.duree and time.perf_counter() - t0 > a.duree):
                 break
-            img, t_img, n = src.derniere()
+            img, pleine, t_img, n = src.les_deux()
             if img is None or n == dernier_n:
                 time.sleep(0.002)
                 continue
@@ -533,7 +582,7 @@ def main():
             r_det, r_prof = f_det.result()[0], f_prof.result()[0]
             carte = r_prof.depth.data.cpu().numpy() if hasattr(r_prof.depth.data, 'cpu') \
                 else np.asarray(r_prof.depth.data)
-            marques = regle.mesurer(img, carte) if regle else []
+            marques = regle.mesurer(pleine, carte) if regle else []
             carte = carte * (regle.echelle if regle else a.echelle)
 
             obst = secteurs(carte, a.seuil)

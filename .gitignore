@@ -31,3 +31,5 @@ data/vision/
 *.rrd
 data/simu/
 data/calib/*.png
+data/cam_wifi/
+data/calib/*.pdf
