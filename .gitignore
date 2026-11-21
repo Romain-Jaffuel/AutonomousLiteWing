@@ -33,3 +33,4 @@ data/simu/
 data/calib/*.png
 data/cam_wifi/
 data/calib/*.pdf
+data/mission/

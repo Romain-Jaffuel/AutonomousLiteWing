@@ -89,16 +89,24 @@ esp_err_t capture(httpd_req_t *req) {
   return r;
 }
 
+// USB frames are counted here too, so fps means frames served either way.
+volatile uint32_t images_usb = 0;
+
+int etat_json(char *j, size_t n) {
+  return snprintf(j, n,
+                  "{\"mode\":\"%s\",\"capteur\":\"%s\",\"fps\":%.1f,\"rssi\":%d,"
+                  "\"temperature_c\":%.1f,\"heap_libre\":%u,\"psram_libre\":%u,"
+                  "\"uptime_s\":%lu,\"images_usb\":%lu}",
+                  mode_reseau, capteur, fps, WiFi.RSSI(), temperatureRead(),
+                  ESP.getFreeHeap(), ESP.getFreePsram(), millis() / 1000,
+                  (unsigned long)images_usb);
+}
+
 esp_err_t etat(httpd_req_t *req) {
-  char j[256];
-  snprintf(j, sizeof j,
-           "{\"mode\":\"%s\",\"capteur\":\"%s\",\"fps\":%.1f,\"rssi\":%d,"
-           "\"temperature_c\":%.1f,\"heap_libre\":%u,\"psram_libre\":%u,"
-           "\"uptime_s\":%lu}",
-           mode_reseau, capteur, fps, WiFi.RSSI(), temperatureRead(),
-           ESP.getFreeHeap(), ESP.getFreePsram(), millis() / 1000);
+  char j[288];
+  int l = etat_json(j, sizeof j);
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, j, strlen(j));
+  return httpd_resp_send(req, j, l);
 }
 
 void serveurs() {
@@ -166,9 +174,17 @@ void setup() {
 
 // Bench path over the USB cable, so the camera can be tested and calibrated
 // without leaving the PC's own network: 'j' returns one frame as
-// "JPG" + 4-byte little-endian length + the JPEG.
+// "JPG" + 4-byte little-endian length + the JPEG; 'e' returns the /etat
+// JSON as one "ETAT{...}" line.
 void loop() {
-  if (Serial.available() && Serial.read() == 'j') {
+  int c = Serial.available() ? Serial.read() : -1;
+  if (c == 'e') {
+    char j[288];
+    etat_json(j, sizeof j);
+    Serial.printf("ETAT%s\n", j);
+  }
+  if (c == 'j') {
+    images_usb++;
     camera_fb_t *fb = esp_camera_fb_get();
     uint32_t n = fb ? fb->len : 0;
     Serial.write((const uint8_t *)"JPG", 3);

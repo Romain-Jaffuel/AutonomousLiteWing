@@ -10,16 +10,23 @@ over send_hover_setpoint streamed at 20 Hz.
 
     python scripts/mission.py               every scenario, PASS/FAIL, exit 0/1
     python scripts/mission.py suivi --png   one scenario, top view saved
+    python scripts/mission.py --direct      live, on vision.py's observations
+    python scripts/mission.py --direct --drone reel     same, real drone [MOTORS]
 
 Conventions: avance in m/s along the nose, never negative (the drone does not
 back into what it cannot see); lacet in deg/s, positive to the left (CCW).
 The sign the firmware expects is to be checked on the real drone.
 """
 import argparse
+import csv
+import json
 import math
 import os
 import random
+import socket
 import sys
+import threading
+import time
 from dataclasses import dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -388,6 +395,163 @@ def vue_dessus(nom, trace, chemin):
     plt.close(fig)
 
 
+# --- live: vision.py's observations, simulated or real drone ---------------
+
+PORT_VISION = 5600
+
+
+class Recepteur:
+    """Newest observation from vision.py over local UDP; older ones are lost,
+    which is the point: the mission acts on the latest frame only."""
+
+    def __init__(self, port=PORT_VISION):
+        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s.bind(('127.0.0.1', port))
+        self.s.settimeout(0.2)
+        self.obs, self.recues, self.actif = None, 0, True
+        threading.Thread(target=self._lire, daemon=True).start()
+
+    def _lire(self):
+        while self.actif:
+            try:
+                data = self.s.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            self.obs = json.loads(data)
+            self.recues += 1
+
+    def fermer(self):
+        self.actif = False
+        self.s.close()
+
+
+class DroneReel:
+    """The four calls on the real drone, through streamed hover setpoints.
+
+    NOT YET FLOWN. One setpoint per mission tick and none of its own: if the
+    mission stalls, the firmware's watchdog must notice. The height setpoint
+    is ramped so take-off and landing are not steps.
+    """
+
+    RAMPE = 0.3                  # m/s on the height setpoint
+
+    def __init__(self):
+        from litewing import LiteWing
+        self.lw = LiteWing(ip=safety.IP)
+        self.lw.connect()
+        self.cf = next(getattr(self.lw, n) for n in ('_cf_instance', '_cf', 'cf')
+                       if getattr(self.lw, n, None) is not None).commander
+        self.lw.arm()            # refuses without the flow and ToF sensors
+        self.z_cmd, self.t, self.en_vol, self.coupe = 0.0, time.time(), False, False
+
+    def decoller(self, h):
+        self.en_vol = True
+
+    def consigne(self, avance, lacet, h):
+        now = time.time()
+        pas = self.RAMPE * min(now - self.t, 0.1)
+        self.t = now
+        self.z_cmd += max(-pas, min(pas, h - self.z_cmd))
+        if h == 0.0 and self.z_cmd < 0.05 and self.etat()['z'] < 0.08:
+            self.cf.send_stop_setpoint()
+            self.en_vol = False
+            return
+        # The Crazyflie hover decoder negates yaw rate; positive is CCW here.
+        # To be checked on the drone before vision drives it.
+        self.cf.send_hover_setpoint(avance, 0.0, -lacet, self.z_cmd)
+
+    def atterrir(self):
+        pass                     # the mission sends h = 0 every tick
+
+    def couper(self):
+        self.cf.send_stop_setpoint()
+        self.en_vol, self.coupe = False, True
+
+    def etat(self):
+        s = self.lw.read_sensors()
+        return {'x': s.x, 'y': s.y, 'z': s.height, 'cap': 0.0,
+                'en_vol': self.en_vol, 'vbat': s.battery or 9.9}
+
+    def fermer(self):
+        try:
+            self.cf.send_stop_setpoint()
+        finally:
+            self.lw.disconnect()
+
+
+def en_direct(a):
+    """Mission ticks at 20 Hz on vision.py's observations.
+
+    With the simulated drone this measures what the simulation assumed:
+    the age of the observation when the command leaves, i.e. the latency.
+    """
+    r = Reglages()
+    rec = Recepteur(a.port)
+    if a.drone == 'reel':
+        print('/!\\ DRONE REEL : les moteurs vont tourner. Zone degagee.')
+        print('x ou Echap coupe, toute autre touche fait atterrir, Ctrl+C coupe.')
+        for i in (5, 4, 3, 2, 1):
+            print(f'  demarrage dans {i}')
+            time.sleep(1)
+        d = DroneReel()
+    else:
+        d = FauxDrone(random.Random(0))
+    nom = f"{time.strftime('%Y-%m-%d_%H%M%S')}_{a.drone}"
+    dossier = os.path.join(RACINE, 'data', 'mission', nom)
+    os.makedirs(dossier, exist_ok=True)
+    journal = open(os.path.join(dossier, 'mission.csv'), 'w', newline='', encoding='utf-8')
+    ecr = csv.writer(journal)
+    ecr.writerow(['t_s', 'etat', 'decision', 'avance', 'lacet', 'age_obs_ms',
+                  'x', 'y', 'z', 'vbat', 'motif'])
+    print(f'en attente de vision.py sur le port {a.port}... journal : {dossier}')
+    while rec.obs is None:
+        time.sleep(0.05)
+    print('observations recues, mission lancee')
+
+    m = Mission(d, r)
+    t0, ages, affiche = time.time(), [], None
+    try:
+        while time.time() - t0 < a.duree:
+            debut = time.time()
+            k = safety.lire_touche()
+            if k is not None and k not in safety.TOUCHES_COUPURE:
+                m.poser('touche')
+            etat = m.pas(debut, rec.obs, abort=k in safety.TOUCHES_COUPURE)
+            if isinstance(d, FauxDrone):
+                d.avancer(safety.PAS_SETPOINT)
+            e, obs = d.etat(), rec.obs
+            age = (debut - obs['t']) * 1000 if obs else float('nan')
+            ages.append(age)
+            ecr.writerow([round(debut - t0, 3), etat, m.decision[0], m.decision[1],
+                          m.decision[2], round(age, 1), round(e['x'], 3), round(e['y'], 3),
+                          round(e['z'], 3), round(e['vbat'], 2), m.motif or ''])
+            if (etat, m.decision[0]) != affiche:
+                motif = f'  motif={m.motif}' if m.motif else ''
+                print(f'{debut - t0:6.1f} s  {etat:12s} {m.decision[0]:8s}'
+                      f' avance {m.decision[1]:+.2f} lacet {m.decision[2]:+.0f}'
+                      f'  obs {age:.0f} ms{motif}')
+                affiche = (etat, m.decision[0])
+            if etat in ('FINI', 'COUPURE'):
+                break
+            time.sleep(max(0.0, safety.PAS_SETPOINT - (time.time() - debut)))
+    except KeyboardInterrupt:
+        d.couper()
+        print('\nCtrl+C : coupure')
+    finally:
+        journal.close()
+        rec.fermer()
+        if isinstance(d, DroneReel):
+            d.fermer()
+    ok = sorted(x for x in ages if x == x)
+    if ok:
+        print(f'{rec.recues} observations, age a l envoi de la consigne : median'
+              f' {ok[len(ok) // 2]:.0f} ms, p95 {ok[int(len(ok) * 0.95) - 1]:.0f} ms'
+              f' (la simulation suppose {r.latence * 1000:.0f} ms)')
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(description='Mission sur drone simule')
     p.add_argument('scenarios', nargs='*', help=f"defaut : tous ({', '.join(SCENARIOS)})")
@@ -396,7 +560,16 @@ def main():
                    help='m/s, derive max du flux optique, non mesuree (P0)')
     p.add_argument('--png', metavar='DOSSIER', nargs='?', const=os.path.join(RACINE, 'data', 'simu'),
                    help='vue de dessus de la premiere graine')
+    p.add_argument('--direct', action='store_true',
+                   help='mission en direct sur les observations de vision.py')
+    p.add_argument('--drone', choices=('faux', 'reel'), default='faux',
+                   help='avec --direct : faux drone (defaut) ou drone reel [MOTEURS]')
+    p.add_argument('--port', type=int, default=PORT_VISION)
+    p.add_argument('--duree', type=float, default=60.0, help='s, avec --direct')
     a = p.parse_args()
+    if a.direct:
+        safety.verifier_duree(a.duree, 600.0 if a.drone == 'faux' else safety.VOL_MAX_S, 'duree')
+        return en_direct(a)
 
     r = Reglages()
     print(f'vitesse max autorisee : {vitesse_max(r):.2f} m/s'

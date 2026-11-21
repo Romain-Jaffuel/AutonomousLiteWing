@@ -46,7 +46,13 @@ class Source:
         if str(src).upper().startswith('COM'):
             # The XIAO on its USB cable, frame by frame (firmware bench path).
             import serial
-            self.serie = serial.Serial(src, 115200, timeout=1.0)
+            try:
+                self.serie = serial.Serial(src, 115200, timeout=1.0)
+            except serial.SerialException as e:
+                raise SystemExit(f'[ERREUR] {src} inaccessible : '
+                                 + ('deja lu par un autre programme (un seul a la fois)'
+                                    if 'denied' in str(e).lower() or 'refus' in str(e).lower()
+                                    else 'camera debranchee ?'))
         else:
             self.cap = cv2.VideoCapture(src, cv2.CAP_DSHOW) if isinstance(src, int) \
                 else cv2.VideoCapture(src)
@@ -59,7 +65,34 @@ class Source:
         self.image, self.pleine, self.t, self.n, self.recues = None, None, 0.0, 0, 0
         self.verrou = threading.Lock()
         self.actif = True
+        # Camera's own health (/etat): temperature, signal, fps. Polled, not
+        # per frame: it changes slowly and costs a round trip.
+        self.etat_camera, self.t_etat = None, 0.0
         threading.Thread(target=self._lire, daemon=True).start()
+        if str(src).startswith('http'):
+            threading.Thread(target=self._sonder_http, args=(src,), daemon=True).start()
+
+    def _sonder_http(self, url):
+        import urllib.request
+        hote = url.split('//')[1].split('/')[0].split(':')[0]
+        while self.actif:
+            try:
+                with urllib.request.urlopen(f'http://{hote}/etat', timeout=1.5) as r:
+                    self.etat_camera = json.loads(r.read())
+            except (OSError, ValueError):
+                self.etat_camera = None
+            time.sleep(2.0)
+
+    def _etat_serie(self):
+        s = self.serie
+        s.write(b'e')
+        t = time.perf_counter()
+        while time.perf_counter() - t < 1.0:
+            l = s.readline()
+            if l.startswith(b'ETAT'):
+                self.etat_camera = json.loads(l[4:])
+                self.etat_camera['mode'] = 'usb'
+                return
 
     def _image_serie(self):
         """One frame over USB: ask with 'j', read 'JPG' + length + JPEG."""
@@ -78,9 +111,36 @@ class Source:
         img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
         return img is not None, img
 
+    def _serie_robuste(self):
+        """A USB write failed once mid-run and killed this thread silently,
+        leaving the pipeline on a frozen frame. Reopen instead."""
+        try:
+            if time.perf_counter() - self.t_etat > 2.0:
+                self.t_etat = time.perf_counter()
+                self._etat_serie()
+            return self._image_serie()
+        except (ValueError, json.JSONDecodeError):
+            return False, None
+        except Exception as e:
+            print(f'[camera] port serie : {e} -> reouverture')
+            port = self.serie.port
+            try:
+                self.serie.close()
+            except Exception:
+                pass
+            while self.actif:
+                time.sleep(1.0)
+                try:
+                    import serial
+                    self.serie = serial.Serial(port, 115200, timeout=1.0)
+                    return False, None
+                except Exception:
+                    continue
+            return False, None
+
     def _lire(self):
         while self.actif:
-            ok, img = self._image_serie() if self.serie else self.cap.read()
+            ok, img = self._serie_robuste() if self.serie else self.cap.read()
             t = time.perf_counter()
             if not ok:
                 time.sleep(0.01)
@@ -323,132 +383,135 @@ def enregistrer_optique(nom, objets, vues, largeur, hauteur):
     return 0 if rms < 1 else 1
 
 
-def disposition(rr, largeur, hauteur, seuil):
-    """Main camera on the left, telemetry stacked on the right.
+class Machine:
+    """Health of the chain around the models: camera, link, laptop.
 
-    Panel titles are in English on purpose: they read as instrument labels.
+    Sampled once a second: per-frame values would only add noise.
     """
+
+    def __init__(self, src):
+        self.src, self.t, self.n0, self.vals = src, 0.0, src.recues, {}
+        try:
+            import psutil
+            self.psutil = psutil
+            psutil.cpu_percent(None)          # first call primes the counter
+        except ImportError:
+            self.psutil = None
+
+    def mesures(self, t, traitees_fps):
+        if t - self.t >= 1.0:
+            recues = (self.src.recues - self.n0) / max(t - self.t, 1e-3) if self.t else 0.0
+            self.t, self.n0 = t, self.src.recues
+            cam = dict(self.src.etat_camera or {})
+            # Over USB the board counts frames served, not a streaming fps.
+            if cam.get('mode') == 'usb' and 'images_usb' in cam:
+                prec = getattr(self, 'usb_prec', None)
+                self.usb_prec = (cam['images_usb'], cam.get('uptime_s', 0))
+                if prec and self.usb_prec[1] > prec[1]:
+                    cam['fps'] = round((self.usb_prec[0] - prec[0]) / (self.usb_prec[1] - prec[1]), 1)
+                else:
+                    cam['fps'] = self.vals.get('cam_fps', '')
+            v = {'recues_fps': round(recues, 1),
+                 'pertes_pct': round(max(0.0, 100 * (1 - traitees_fps / recues)), 0)
+                 if recues else '',
+                 'temp_c': cam.get('temperature_c', ''), 'rssi_dbm': cam.get('rssi', ''),
+                 'cam_fps': cam.get('fps', ''), 'lien': cam.get('mode', ''),
+                 'cpu_pct': '', 'pc_batterie': ''}
+            if self.psutil:
+                v['cpu_pct'] = round(self.psutil.cpu_percent(None))
+                b = self.psutil.sensors_battery()
+                if b:
+                    v['pc_batterie'] = f"{'secteur' if b.power_plugged else 'batterie'} {b.percent:.0f}%"
+            self.vals = v
+        return self.vals
+
+
+def disposition(rr, largeur, hauteur, seuil):
+    """Camera on the left, status and three curves on the right. Rerun's own
+    look; axes scale themselves over a rolling 20 s window."""
     import rerun.blueprint as rrb
     fenetre = rrb.VisibleTimeRange(
         't', start=rrb.TimeRangeBoundary.cursor_relative(seconds=-20),
         end=rrb.TimeRangeBoundary.cursor_relative())
-    fond = rrb.Background(kind=rrb.BackgroundKind.SolidColor, color=(14, 17, 22))
-
-    def courbe(origine, titre, plage):
-        return rrb.TimeSeriesView(
-            origin=origine, name=titre, time_ranges=fenetre,
-            axis_y=rrb.ScalarAxis(range=plage, zoom_lock=True),
-            plot_legend=rrb.PlotLegend(rrb.Corner2D.RightTop))
-
+    # Column shares fit a 4:3 image at full height on a 16:10 screen, so the
+    # camera fills its panel instead of floating between white bands.
     rr.send_blueprint(rrb.Blueprint(
         rrb.Horizontal(
-            rrb.Spatial2DView(origin='camera/image', name='Main camera', background=fond),
+            rrb.Spatial2DView(origin='camera/image', name='Camera'),
             rrb.Vertical(
                 rrb.TextDocumentView(origin='etat', name='Status'),
-                courbe('courbes/obstacles', 'Obstacle range [m]', (0.0, 4.0)),
-                courbe('courbes/personnes', 'Person range [m]', (0.0, 4.0)),
-                courbe('courbes/perf', 'Throughput [fps | ms]', (0.0, 40.0)),
-                rrb.Spatial2DView(origin='camera/profondeur', name='Depth [m]',
-                                  background=fond),
-                row_shares=[1.2, 1, 1, 1, 1]),
-            column_shares=[3, 2]),
+                rrb.TimeSeriesView(origin='plots/obstacle', name='Obstacle distance (m)',
+                                   time_ranges=fenetre),
+                rrb.TimeSeriesView(origin='plots/person', name='Person distance (m)',
+                                   time_ranges=fenetre),
+                rrb.TimeSeriesView(origin='plots/performance', name='Performance',
+                                   time_ranges=fenetre),
+                row_shares=[0.62, 1, 1, 1]),
+            column_shares=[2.3, 1]),
+        rrb.TimePanel(state='collapsed'),
         collapse_panels=True))
-
-    # Series styling, logged once: colour, name, width.
-    styles = {'courbes/obstacles/gauche': (COULEURS['L'], 'L', 1.5),
-              'courbes/obstacles/centre': (COULEURS['C'], 'C', 2.0),
-              'courbes/obstacles/droite': (COULEURS['R'], 'R', 1.5),
-              'courbes/obstacles/seuil': (COULEURS['bloque'], 'stop', 1.0),
-              'courbes/personnes/plus_proche': (COULEURS['personne'], 'nearest', 1.5),
-              'courbes/personnes/cible': (COULEURS['cible'], 'target', 2.5),
-              'courbes/perf/fps': (COULEURS['C'], 'fps', 1.5),
-              'courbes/perf/traitement_ms': (COULEURS['objet'], 'ms', 1.5)}
-    for chemin, (c, nom, l) in styles.items():
-        rr.log(chemin, rr.SeriesLines(colors=c, names=nom, widths=l), static=True)
-
-    # Reticle and sector boundaries: fixed, drawn once over the image.
-    cx, cy, r = largeur / 2, hauteur / 2, 8
-    traits = [[(cx - r, cy), (cx - 3, cy)], [(cx + 3, cy), (cx + r, cy)],
-              [(cx, cy - r), (cx, cy - 3)], [(cx, cy + 3), (cx, cy + r)]]
-    traits += [[(i * largeur / 3, hauteur * 0.2), (i * largeur / 3, hauteur * 0.8)]
-               for i in (1, 2)]
-    rr.log('camera/image/reticule', rr.LineStrips2D(
-        traits, colors=(200, 210, 220, 140), radii=0.4), static=True)
+    for chemin, nom in SERIES.items():
+        rr.log(chemin, rr.SeriesLines(names=nom), static=True)
 
 
-COULEURS = {'cible': (255, 159, 28), 'personne': (230, 236, 242), 'objet': (77, 171, 247),
-            'libre': (64, 192, 87), 'bloque': (250, 82, 82),
-            'L': (151, 117, 250), 'C': (32, 201, 151), 'R': (252, 196, 25)}
+SERIES = {'plots/obstacle/left': 'Left', 'plots/obstacle/center': 'Center',
+          'plots/obstacle/right': 'Right', 'plots/obstacle/stop': 'Stop threshold',
+          'plots/person/nearest': 'Nearest person', 'plots/person/target': 'Target',
+          'plots/performance/fps': 'FPS', 'plots/performance/processing': 'Processing time (ms)',
+          'plots/performance/latency': 'Frame latency (ms)'}
 ETATS = {'SUIVRE': 'FOLLOW', 'TOURNER': 'TURN', 'HOLD': 'HOLD'}
+
+COULEURS = {'cible': (255, 159, 28), 'autre': (200, 200, 200),
+            'libre': (64, 192, 87), 'bloque': (250, 82, 82)}
 
 
 def montrer(rr, t, img, carte, vus, cible_id, obst, marques, ligne, seuil):
     rr.set_time('t', duration=t)
     h, w = img.shape[:2]
-    # JPEG and millimetres: raw frames came to 12 MB/s.
+    # JPEG: raw frames came to 12 MB/s.
     rr.log('camera/image', rr.Image(img, color_model='BGR').compress(jpeg_quality=80))
-
-    def est_cible(q):
-        return q['personne'] and q['id'] == cible_id
-
-    def teinte(q):
-        if q['personne']:
-            return COULEURS['cible'] if est_cible(q) else COULEURS['personne']
-        return COULEURS['objet']
-
     rr.log('camera/image/detections', rr.Boxes2D(
         array=np.array([q['xyxy'] for q in vus]).reshape(-1, 4),
         array_format=rr.Box2DFormat.XYXY,
-        labels=[(f"TGT #{q['id']}  {q['m']:.2f} m" if est_cible(q) else
-                 f"{q['classe']}{' #%d' % q['id'] if q['id'] >= 0 else ''}"
-                 f"  {q['m']:.2f} m  {q['conf']:.0%}") for q in vus],
-        colors=[teinte(q) for q in vus],
-        radii=[1.6 if est_cible(q) else 0.8 for q in vus]))
+        labels=[f"{q['classe']} {q['m']:.1f} m" for q in vus],
+        colors=[COULEURS['cible'] if q['personne'] and q['id'] == cible_id
+                else COULEURS['autre'] for q in vus]))
     rr.log('camera/image/secteurs', rr.Boxes2D(
         mins=[(i * w / 3 + 2, h * 0.2) for i in range(3)],
         sizes=[(w / 3 - 4, h * 0.6)] * 3,
-        labels=[f"{c}  {obst[n]['m']:.2f} m" for c, n in zip('LCR', SECTEURS)],
-        colors=[COULEURS['libre'] if obst[n]['libre'] else COULEURS['bloque'] for n in SECTEURS],
-        radii=0.5))
+        colors=[COULEURS['libre'] if obst[n]['libre'] else COULEURS['bloque'] for n in SECTEURS]))
     if marques:
         rr.log('camera/image/marqueur', rr.LineStrips2D(
             [np.vstack([c, c[:1]]) for c, _ in marques],
-            labels=[f'ARUCO  {z:.3f} m' for _, z in marques], colors=COULEURS['libre'],
-            radii=1.0))
+            labels=[f'{z:.2f} m' for _, z in marques], colors=COULEURS['libre']))
     else:
         rr.log('camera/image/marqueur', rr.Clear(recursive=False))
-    rr.log('camera/profondeur', rr.DepthImage(
-        np.clip(carte * 1000, 0, 65535).astype(np.uint16), meter=1000.0,
-        colormap='turbo', depth_range=(0.0, 5000.0)))
 
-    for n in SECTEURS:
-        rr.log(f'courbes/obstacles/{n}', rr.Scalars(obst[n]['m']))
-    rr.log('courbes/obstacles/seuil', rr.Scalars(seuil))
-    # Nearest person even with no target chosen: the curve is never empty
-    # while someone is in view.
+    for n, cote in zip(SECTEURS, ('left', 'center', 'right')):
+        rr.log(f'plots/obstacle/{cote}', rr.Scalars(obst[n]['m']))
+    rr.log('plots/obstacle/stop', rr.Scalars(seuil))
+    # NaN when nobody is seen breaks the line instead of drawing a straight
+    # segment across seconds with no reading.
     gens = [q['m'] for q in vus if q['personne']]
-    if gens:
-        rr.log('courbes/personnes/plus_proche', rr.Scalars(min(gens)))
-    if ligne['cible'] != '':
-        rr.log('courbes/personnes/cible', rr.Scalars(ligne['cible_m']))
-    rr.log('courbes/perf/fps', rr.Scalars(ligne['fps']))
-    rr.log('courbes/perf/traitement_ms', rr.Scalars(ligne['traitement_ms']))
+    rr.log('plots/person/nearest', rr.Scalars(min(gens) if gens else float('nan')))
+    rr.log('plots/person/target',
+           rr.Scalars(ligne['cible_m'] if ligne['cible'] != '' else float('nan')))
+    rr.log('plots/performance/fps', rr.Scalars(ligne['fps']))
+    rr.log('plots/performance/processing', rr.Scalars(ligne['traitement_ms']))
+    rr.log('plots/performance/latency', rr.Scalars(ligne['age_ms']))
 
-    def secteur(n):
-        return f"{obst[n]['m']:.2f}" + ('' if obst[n]['libre'] else ' ⛔')
+    def v(cle, fmt='{}'):
+        x = ligne.get(cle, '')
+        return fmt.format(x) if x != '' else '-'
 
-    cible = (f"#{ligne['cible']}  {ligne['cible_m']:.2f} m  dx {ligne['cible_ecart_x']:+.2f}"
-             if ligne['cible'] != '' else 'none — press `c`')
+    cible = f"{ligne['cible_m']:.2f} m" if ligne['cible'] != '' else 'none (press C)'
     rr.log('etat', rr.TextDocument(
-        f"### {ETATS.get(ligne['etat'], ligne['etat'])}\n\n"
-        f"| | |\n|:--|--:|\n"
-        f"| cmd vx | `{ligne['avance']:+.2f} m/s` |\n"
-        f"| cmd yaw | `{ligne['lacet']:+.0f} deg/s` |\n"
-        f"| target | `{cible}` |\n"
-        f"| range L / C / R | `{secteur('gauche')} / {secteur('centre')} / {secteur('droite')}` |\n"
-        f"| stop at | `{seuil:.2f} m` |\n"
-        f"| frame | `{ligne['fps']} fps · {ligne['traitement_ms']:.0f} ms · age {ligne['age_ms']:.0f} ms` |\n"
-        f"| depth scale | `x{ligne['echelle']:.3f}` |\n",
+        f"**{ETATS.get(ligne['etat'], ligne['etat'])}** · forward {ligne['avance']:+.2f} m/s"
+        f" · yaw rate {ligne['lacet']:+.0f} °/s\n\n"
+        f"Target {cible} · obstacles L {obst['gauche']['m']:.2f} / C {obst['centre']['m']:.2f}"
+        f" / R {obst['droite']['m']:.2f} m\n\n"
+        f"Camera {v('temp_c', '{:.1f} °C')} · {v('rssi_dbm', '{} dBm')}"
+        f" · {ligne['fps']} FPS · {ligne['traitement_ms']:.0f} ms · CPU {v('cpu_pct', '{} %')}",
         media_type=rr.MediaType.MARKDOWN))
 
 
@@ -466,7 +529,11 @@ def rapport(dossier, seuil):
         return [float(r[k]) if r[k] != '' else np.nan for r in L]
 
     t = col('t_s')
-    fig, ax = plt.subplots(4, 1, figsize=(9, 9), sharex=True)
+    fig, ax = plt.subplots(5, 1, figsize=(9, 11), sharex=True)
+    # Heat builds over minutes: the one camera value worth a curve afterwards.
+    ax[4].plot(t, col('temp_c'), color='C3')
+    ax[4].axhline(75, color='r', ls='--', lw=1)
+    ax[4].set_ylabel('camera (C)')
     for n in SECTEURS:
         ax[0].plot(t, col(f'{n}_m'), label=n, lw=1)
     ax[0].axhline(seuil, color='r', ls='--', lw=1, label='seuil')
@@ -480,7 +547,7 @@ def rapport(dossier, seuil):
     ax[2].legend(loc='upper right', fontsize=8)
     ax[3].plot(t, col('echelle'), color='C2')
     ax[3].set_ylabel('echelle')
-    ax[3].set_xlabel('t (s)')
+    ax[4].set_xlabel('t (s)')
     for x in ax:
         x.grid(alpha=0.3)
     fig.tight_layout()
@@ -512,6 +579,8 @@ def main():
     p.add_argument('--duree', type=float, default=0, help='s, 0 = jusqu a q')
     p.add_argument('--rerun', default='spawn', help='spawn, non, ou fichier .rrd')
     p.add_argument('--apercu', help='ecrit l image annotee chaque seconde')
+    p.add_argument('--mission', default=f'127.0.0.1:{mission.PORT_VISION}',
+                   help='HOTE:PORT ou envoyer chaque observation (mission.py --direct), ou non')
     a = p.parse_args()
 
     largeur, hauteur = map(int, a.resolution.lower().split('x'))
@@ -550,9 +619,11 @@ def main():
     dossier = os.path.join(SORTIE, f'{datetime.now():%Y-%m-%d_%H%M%S}')
     os.makedirs(dossier, exist_ok=True)
     journal = open(os.path.join(dossier, 'vision.csv'), 'w', newline='', encoding='utf-8')
-    champs = ['t_s', 'image', 'age_ms', 'traitement_ms', 'fps', 'echelle', 'marqueur_m',
+    champs = ['t_s', 'image', 'age_ms', 'traitement_ms', 'fps', 'recues_fps', 'pertes_pct',
+              'echelle', 'marqueur_m',
               'gauche_m', 'centre_m', 'droite_m', 'cible', 'cible_m', 'cible_ecart_x',
-              'etat', 'avance', 'lacet']
+              'etat', 'avance', 'lacet', 'objets', 'personnes',
+              'temp_c', 'rssi_dbm', 'cam_fps', 'lien', 'cpu_pct', 'pc_batterie']
     ecr = csv.DictWriter(journal, fieldnames=champs)
     ecr.writeheader()
 
@@ -562,9 +633,16 @@ def main():
     print(f'journal : {dossier}')
     print('c = choisir la cible, q = quitter')
 
+    envoi = None
+    if a.mission != 'non':
+        import socket
+        hote, _, port = a.mission.partition(':')
+        envoi = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM), (hote, int(port)))
+
     pool = ThreadPoolExecutor(2)       # detector and depth on different chips
     t0 = time.perf_counter()
     dernier_n, cible_id, cadence, t_apercu = 0, None, [], 0.0
+    pc = Machine(src)
     try:
         while True:
             k = touche()
@@ -598,6 +676,12 @@ def main():
                 cx = (cible['xyxy'][0] + cible['xyxy'][2]) / 2
                 cible['ecart_x'] = cx / largeur - 0.5      # -0.5 left .. +0.5 right
             etat, avance, lacet = mission.decider({'obstacles': obst, 'cible': cible}, reglages)
+            if envoi:
+                # Capture time on the wall clock, so the mission can age it.
+                obs = {'t': time.time() - (time.perf_counter() - t_img), 'obstacles': obst,
+                       'cible': {'m': float(cible['m']), 'ecart_x': float(cible['ecart_x'])}
+                       if cible else None}
+                envoi[0].sendto(json.dumps(obs).encode(), envoi[1])
 
             fin = time.perf_counter()
             cadence = [t for t in cadence if fin - t < 1.0] + [fin]
@@ -612,7 +696,9 @@ def main():
                      'cible': cible_id if cible else '',
                      'cible_m': round(cible['m'], 2) if cible else '',
                      'cible_ecart_x': round(cible['ecart_x'], 3) if cible else '',
-                     'etat': etat, 'avance': avance, 'lacet': lacet}
+                     'etat': etat, 'avance': avance, 'lacet': lacet,
+                     'objets': len(vus), 'personnes': len(pers)}
+            ligne.update(pc.mesures(fin, len(cadence)))
             ecr.writerow(ligne)
 
             if rr:
