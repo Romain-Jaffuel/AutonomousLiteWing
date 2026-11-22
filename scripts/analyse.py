@@ -108,9 +108,13 @@ def resume(dossier):
         t1 = vol[-1]['t_s'] if vol else etat[-1]['t_s']
         v = [r['vbat'] for r in etat if t0 <= r['t_s'] <= t1] or \
             [r['vbat'] for r in etat]
-        s['vbat_depart'] = round(v[0], 3)
+        # Resting voltage is the first sample of the run, before the motors
+        # load the pack: taken inside the window it is already sagging, and
+        # a good pack at 4.04 V rest was flagged as spent at 3.60 V loaded.
+        repos = etat[0]['vbat']
+        s['vbat_depart'] = round(repos, 3)
         s['vbat_min'] = round(min(v), 3)
-        s['vbat_chute'] = round(v[0] - min(v), 3)
+        s['vbat_chute'] = round(repos - min(v), 3)
         s['vbat_moyenne'] = round(sum(v) / len(v), 3)
         if s['vbat_depart'] < safety.VBAT_COMPARABLE:
             s['drapeaux'].append('pack_faible')
