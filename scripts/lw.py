@@ -519,6 +519,25 @@ def _collecte(cf, duree, sacs):
     return {nom: list(v) for nom, v in sacs.items()}
 
 
+def leds_module(cf):
+    """Light the module's four WS2812 red, green, blue, then off.
+
+    They hang on the drone's VBUS rail and are driven from IO20, on the same
+    connector rows as the ToF's I2C lines: if they answer, power and that
+    part of the connector are sound, and a silent ToF is the sensor itself
+    or its two I2C lines.
+    """
+    from litewing.leds import LEDController
+    leds = LEDController()
+    leds.attach(cf)
+    print('>>> Regarde les 4 LED du module : rouge, vert, bleu, puis eteintes.')
+    for nom, c in (('rouge', (255, 0, 0)), ('vert', (0, 255, 0)), ('bleu', (0, 0, 255))):
+        ok = leds.set_color(*c)
+        print(f'    {nom:5s} {"envoye" if ok else "ENVOI REFUSE"}')
+        time.sleep(1.0)
+    leds.set_color(0, 0, 0)
+
+
 def cmd_check(a):
     """Pre-flight checks, no motors. Exit 0 if everything passes.
 
@@ -549,6 +568,8 @@ def cmd_check(a):
         print(f'>>> Leve et deplace le drone a la main {a.duree:.0f} s,'
               ' au-dessus d une surface texturee et eclairee.')
         _collecte(cf, a.duree, sacs)
+        if getattr(a, 'leds', False):
+            leds_module(cf)
     finally:
         for b in blocs:
             try:
@@ -868,6 +889,8 @@ def main():
                    help='duree du mouvement a la main (defaut 3 s)')
     c.add_argument('--baseline', nargs='?', const=os.path.join(DOSSIER_DATA,
                    'baseline'), help='enchainer un dump dans ce dossier')
+    c.add_argument('--leds', action='store_true',
+                   help='allumer les LED du module en fin de test (diagnostic)')
     c.set_defaults(fn=cmd_check)
 
     m = sous.add_parser('cam', help='flux camera et cout sur le lien du drone')
