@@ -616,10 +616,22 @@ def cmd_check(a):
     r.append(('PASS', 'flux', f'{d:.0f} unites pendant le mouvement') if d > 0
              else ('FAIL', 'flux', 'aucune reaction au mouvement'))
 
+    # A frozen sensor still reports a plausible squal, so squal alone misses
+    # it. This is what sent the drone into a wall on 2026-12-05.
+    deltas = [(e['motion.deltaX'], e['motion.deltaY']) for e in cap]
+    r.append(('FAIL', 'flux fige', f'{safety.FLUX_FIGE_N} zeros parfaits'
+              ' de suite : capteur fige, pas de vol')
+             if safety.flux_fige(deltas) else
+             ('PASS', 'flux fige', 'le capteur bouge encore'))
+
     sq = sorted(e['motion.squal'] for e in cap)
     med = sq[len(sq) // 2] if sq else 0
-    r.append(('PASS', 'squal', f'median {med:.0f}') if med > 0
-             else ('FAIL', 'squal', 'nul, surface lisse ou module absent'))
+    if not sq:
+        r.append(('FAIL', 'squal', 'aucune lecture'))
+    else:
+        etat_sq = 'PASS' if med >= safety.SQUAL_MINI else 'FAIL'
+        r.append((etat_sq, 'squal', f'median {med:.0f}'
+                  f' (minimum {safety.SQUAL_MINI}, sol texture requis)'))
 
     if not est:
         r.append(('FAIL', 'estime', 'stateEstimate muet'))
@@ -679,6 +691,12 @@ def cmd_vol(a):
             time.sleep(1)
 
     etat = {'motif': None, 'fini': False, 'cible_mm': 0}
+    deltas = []        # flow history, for the frozen-sensor check
+    # If the library ever renames delta_x/delta_y, getattr would return 0
+    # forever and the frozen-flow guard would cut the motors on a healthy
+    # drone. A guard that fires wrongly is worse than none, so it only arms
+    # once the attributes are confirmed present.
+    surveille_flux = False
 
     def voler(drone):
         try:
@@ -719,6 +737,12 @@ def cmd_vol(a):
             print('[AVERTISSEMENT] connexion interne introuvable :'
                   ' vol sans enregistrement')
 
+        sonde = drone.read_sensors()
+        surveille_flux = (hasattr(sonde, 'delta_x') and hasattr(sonde, 'delta_y'))
+        if not surveille_flux:
+            print('[AVERTISSEMENT] delta_x/delta_y absents de read_sensors :'
+                  ' surveillance du flux fige DESACTIVEE')
+
         drone.arm()
         fil = threading.Thread(target=voler, args=(drone,), daemon=True)
         debut = time.time()
@@ -729,7 +753,11 @@ def cmd_vol(a):
                 s = drone.read_sensors()
                 v = getattr(s, 'battery', 0) or 0
                 h = getattr(s, 'height', 0) or 0
-                if v and v < safety.VBAT_PLANCHER:
+                deltas.append((getattr(s, 'delta_x', 0) or 0,
+                               getattr(s, 'delta_y', 0) or 0))
+                if surveille_flux and safety.flux_fige(deltas):
+                    etat['motif'] = 'flux fige'
+                elif v and v < safety.VBAT_PLANCHER:
                     etat['motif'] = f'batterie {v:.2f} V sous le plancher'
                 elif h > safety.HAUTEUR_MAX_M:
                     etat['motif'] = f'hauteur {h:.2f} m au-dessus du plafond'
@@ -745,10 +773,12 @@ def cmd_vol(a):
         except KeyboardInterrupt:
             etat['motif'] = 'Ctrl+C'
         if etat['motif']:
-            # Only an explicit operator abort cuts. Everything else lands:
-            # emergency_stop in the air drops the drone, which is worse than
-            # the condition that triggered it.
-            coupe = etat['motif'] in ('x', 'Ctrl+C')
+            # Landing normally beats cutting: emergency_stop drops the
+            # drone. But land() steers on the position estimate, so once the
+            # flow has frozen that estimate is already wrong and landing would
+            # fly the drone somewhere of its own choosing. Then a short drop
+            # is the lesser evil, which is why 'flux fige' cuts.
+            coupe = etat['motif'] in ('x', 'Ctrl+C', 'flux fige')
             print(f"\n[STOP] {etat['motif']} ->"
                   f" {'coupure' if coupe else 'atterrissage'}")
             try:

@@ -55,6 +55,27 @@ def appliquer_reglages(cf):
         cf.param.set_value(nom, valeur)
 
 
+# A live flow sensor never holds an exact zero for long, not even held still:
+# there is always noise. A sustained perfect zero while squal still reports
+# texture means the sensor has frozen. Measured 2026-12-05: deltas at exactly
+# 0 for 12 s with squal 12-28, and the module's LEDs told nothing, the
+# firmware driving no LED ring (deck.bcLedRing = 0). Nothing else catches it.
+FLUX_FIGE_N = 20          # consecutive exact zeros that count as frozen
+SQUAL_MINI = 30           # below this the surface is too poor to trust
+
+
+def flux_fige(deltas):
+    """True when the last FLUX_FIGE_N samples are all exactly (0, 0).
+
+    `deltas` is a sequence of (dx, dy). Caller decides what to do: on the
+    ground refuse to lift, in flight cut rather than land, because land()
+    steers on the position estimate that a frozen flow has already corrupted.
+    """
+    recents = list(deltas)[-FLUX_FIGE_N:]
+    return len(recents) >= FLUX_FIGE_N and all(
+        dx == 0 and dy == 0 for dx, dy in recents)
+
+
 class Refus(Exception):
     """A requested value falls outside the limits above."""
 
