@@ -40,6 +40,20 @@ TIMEOUT_CONNEXION = 10.0
 
 TOUCHES_COUPURE = (b'x', b'X', b'\x1b')
 
+# Flight settings sent at every connection. The firmware now on the drone
+# (Dec 2025, the only one that starts both module sensors) boots with the
+# estimator at 1, where the flow sensor is unused, and a hover thrust of
+# 24000 under this drone's ~35000 lift; the March 2026 build carried these.
+# The library itself resends thrustBase at connect, from its thrust_base.
+POUSSEE_BASE = 36000
+REGLAGES_VOL = {'stabilizer.estimator': '2', 'posCtlPid.thrustMin': '8000',
+                'kalman.pNAcc_xy': '0.3', 'kalman.pNAcc_z': '0.5'}
+
+
+def appliquer_reglages(cf):
+    for nom, valeur in REGLAGES_VOL.items():
+        cf.param.set_value(nom, valeur)
+
 
 class Refus(Exception):
     """A requested value falls outside the limits above."""

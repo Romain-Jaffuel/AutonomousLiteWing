@@ -549,6 +549,8 @@ def cmd_check(a):
     sacs = {nom: [] for nom in CHECK_BLOCS}
     blocs, manquants = [], []
     cf = connecter(attente_toc=3.0)
+    # The estimate is only worth checking with the estimator flight uses.
+    safety.appliquer_reglages(cf)
     try:
         for nom, variables in CHECK_BLOCS.items():
             try:
@@ -692,6 +694,7 @@ def cmd_vol(a):
 
     code, enr = 0, None
     with LiteWing(ip=safety.IP) as drone:
+        drone.thrust_base = safety.POUSSEE_BASE    # sent by connect()
         drone.connect()
         drone.hover_trim_roll = a.trim_roll
         drone.hover_trim_pitch = a.trim_pitch
@@ -702,6 +705,13 @@ def cmd_vol(a):
         cf = next((getattr(drone, n) for n in
                    ('_cf_instance', '_cf', 'cf', 'crazyflie')
                    if getattr(drone, n, None) is not None), None)
+        # Without them the estimator stays at 1 and ignores the flow sensor:
+        # no flight then, rather than one that drifts off.
+        if cf is None:
+            print('[STOP] connexion interne introuvable : reglages de vol'
+                  ' non envoyes, vol annule')
+            return 1
+        safety.appliquer_reglages(cf)
         if cf is not None and hasattr(cf, 'log'):
             enr = Enregistreur(cf, lambda: etat['cible_mm'], 'vol')
             enr.demarrer()

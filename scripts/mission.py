@@ -440,9 +440,12 @@ class DroneReel:
     def __init__(self):
         from litewing import LiteWing
         self.lw = LiteWing(ip=safety.IP)
+        self.lw.thrust_base = safety.POUSSEE_BASE      # sent by connect()
         self.lw.connect()
-        self.cf = next(getattr(self.lw, n) for n in ('_cf_instance', '_cf', 'cf')
-                       if getattr(self.lw, n, None) is not None).commander
+        cf = next(getattr(self.lw, n) for n in ('_cf_instance', '_cf', 'cf')
+                  if getattr(self.lw, n, None) is not None)
+        safety.appliquer_reglages(cf)                  # Kalman, or no flow
+        self.cf = cf.commander
         self.lw.arm()            # refuses without the flow and ToF sensors
         self.z_cmd, self.t, self.en_vol, self.coupe = 0.0, time.time(), False, False
 
