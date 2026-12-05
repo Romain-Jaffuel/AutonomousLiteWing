@@ -143,6 +143,10 @@ class Enregistreur:
         self.recues = {nom: [] for nom in BLOCS}
         self.ouverts = []
         self.origine_ms = None
+        # Last estimated position, read by vol's supervisor. It arrives in the
+        # flux block and nowhere else, and nothing else sees a hover walk away.
+        self.derive = (0.0, 0.0)
+        self.recu_flux = False
 
     def _horodatage(self, ms):
         """Seconds since the first packet, on the drone's clock. The PC clock
@@ -150,6 +154,13 @@ class Enregistreur:
         if self.origine_ms is None:
             self.origine_ms = ms
         return (ms - self.origine_ms) / 1000.0
+
+    def _recu(self, nom, variables, ms, data):
+        self.recues[nom].append([self._horodatage(ms), self.commande()]
+                                + [data.get(v, 0) for v in variables])
+        if 'stateEstimate.x' in data:
+            self.derive = (data['stateEstimate.x'], data['stateEstimate.y'])
+            self.recu_flux = True
 
     def demarrer(self):
         from cflib.crazyflie.log import LogConfig
@@ -160,9 +171,7 @@ class Enregistreur:
                     bloc.add_variable(v)
                 bloc.data_received_cb.add_callback(
                     lambda ms, data, lc, nom=nom, variables=variables:
-                    self.recues[nom].append(
-                        [self._horodatage(ms), self.commande()]
-                        + [data.get(v, 0) for v in variables]))
+                    self._recu(nom, variables, ms, data))
                 self.cf.log.add_config(bloc)
                 bloc.start()
                 self.ouverts.append(bloc)
@@ -513,9 +522,21 @@ CHECK_BLOCS = {
 
 
 def _collecte(cf, duree, sacs):
+    """Wait while the log blocks fill, keeping the uplink alive.
+
+    The firmware stops sending log data when nothing comes up the link for
+    about half a second. Measured 2026-12-05 at 100 ms: 9 packets out of 100
+    with a silent uplink, 99 out of 100 with setpoints at 20 Hz. Without this
+    every check read a handful of samples and called it a pass. Thrust is 0,
+    so nothing turns.
+    """
     fin = time.time() + duree
     while time.time() < fin:
-        time.sleep(0.05)
+        try:
+            cf.commander.send_setpoint(0, 0, 0, 0)
+        except Exception:
+            pass
+        time.sleep(safety.PAS_SETPOINT)
     return {nom: list(v) for nom, v in sacs.items()}
 
 
@@ -590,7 +611,11 @@ def cmd_check(a):
         return 1
     # everything after the rest phase is the hand-movement window
     bouge = cap[len(repos['capteurs']):]
-    r = [('PASS', 'lien', f'{len(cap)} echantillons')]
+    attendu = int((1.5 + a.duree) / 0.05 * 0.8)
+    r = [(('PASS' if len(cap) >= attendu else 'FAIL'), 'lien',
+          f'{len(cap)} echantillons'
+          + ('' if len(cap) >= attendu else f', moins que les {attendu}'
+             ' attendus : le lien est tombe pendant la mesure'))]
     if manquants:
         r.append(('FAIL', 'blocs', 'non demarres : ' + ', '.join(manquants)))
 
@@ -613,33 +638,37 @@ def cmd_check(a):
         r.append(('PASS', 'hauteur', f'{min(h):.0f} a {max(h):.0f} mm'))
 
     d = sum(abs(e['motion.deltaX']) + abs(e['motion.deltaY']) for e in bouge)
-    r.append(('PASS', 'flux', f'{d:.0f} unites pendant le mouvement') if d > 0
-             else ('FAIL', 'flux', 'aucune reaction au mouvement'))
+    r.append(('PASS', 'flux', f'{d:.0f} unites pendant le mouvement')
+             if d >= safety.FLUX_MINI else
+             ('FAIL', 'flux', f'{d:.0f} unites seulement, minimum'
+              f' {safety.FLUX_MINI} : capteur muet ou sol sans texture'))
 
-    # A frozen sensor still reports a plausible squal, so squal alone misses
-    # it. This is what sent the drone into a wall on 2026-12-05.
-    deltas = [(e['motion.deltaX'], e['motion.deltaY']) for e in cap]
-    r.append(('FAIL', 'flux fige', f'{safety.FLUX_FIGE_N} zeros parfaits'
-              ' de suite : capteur fige, pas de vol')
-             if safety.flux_fige(deltas) else
-             ('PASS', 'flux fige', 'le capteur bouge encore'))
-
+    # There is deliberately no frozen-sensor verdict here: a healthy PMW3901
+    # held exact zeros for 2.8 s while being moved by hand, so no threshold on
+    # consecutive zeros separates a frozen sensor from a working one.
     sq = sorted(e['motion.squal'] for e in cap)
     med = sq[len(sq) // 2] if sq else 0
     if not sq:
         r.append(('FAIL', 'squal', 'aucune lecture'))
     else:
-        etat_sq = 'PASS' if med >= safety.SQUAL_MINI else 'FAIL'
-        r.append((etat_sq, 'squal', f'median {med:.0f}'
-                  f' (minimum {safety.SQUAL_MINI}, sol texture requis)'))
+        # Informative, never a FAIL: measured higher on the floor out of the
+        # sensor's range than in the air inside it, so it does not decide.
+        etat_sq = 'PASS' if med >= safety.SQUAL_MINI else 'WARN'
+        r.append((etat_sq, 'squal', f'median {med:.0f} (indicatif,'
+                  f' repere {safety.SQUAL_MINI})'))
 
     if not est:
         r.append(('FAIL', 'estime', 'stateEstimate muet'))
     else:
         bouge_est = est[len(repos['estime']):] or est
         amp = max(max(abs(e[k]) for k in e) for e in bouge_est)
-        r.append(('PASS', 'estime', f'repond, amplitude {amp:.2f} m') if amp > 0
-                 else ('FAIL', 'estime', 'reste a zero'))
+        if amp <= 0:
+            r.append(('FAIL', 'estime', 'reste a zero'))
+        elif amp > safety.DERIVE_MAX_M:
+            r.append(('FAIL', 'estime', f'amplitude {amp:.1f} m : la position'
+                      ' diverge, elle ne suit pas le drone'))
+        else:
+            r.append(('PASS', 'estime', f'repond, amplitude {amp:.2f} m'))
 
     for etat, nom, detail in r:
         print(f'{etat:4}  {nom:9}: {detail}')
@@ -691,12 +720,6 @@ def cmd_vol(a):
             time.sleep(1)
 
     etat = {'motif': None, 'fini': False, 'cible_mm': 0}
-    deltas = []        # flow history, for the frozen-sensor check
-    # If the library ever renames delta_x/delta_y, getattr would return 0
-    # forever and the frozen-flow guard would cut the motors on a healthy
-    # drone. A guard that fires wrongly is worse than none, so it only arms
-    # once the attributes are confirmed present.
-    surveille_flux = False
 
     def voler(drone):
         try:
@@ -737,11 +760,13 @@ def cmd_vol(a):
             print('[AVERTISSEMENT] connexion interne introuvable :'
                   ' vol sans enregistrement')
 
-        sonde = drone.read_sensors()
-        surveille_flux = (hasattr(sonde, 'delta_x') and hasattr(sonde, 'delta_y'))
-        if not surveille_flux:
-            print('[AVERTISSEMENT] delta_x/delta_y absents de read_sensors :'
-                  ' surveillance du flux fige DESACTIVEE')
+        # No flight without the drift guard: the position estimate is the only
+        # thing that sees the drone heading for a wall, and it reaches us
+        # through this block alone.
+        if enr is None or not any(b.name == 'flux' for b in enr.ouverts):
+            print('[STOP] bloc flux non ouvert : la derive de position ne'
+                  ' serait pas surveillee, vol annule')
+            return 1
 
         drone.arm()
         fil = threading.Thread(target=voler, args=(drone,), daemon=True)
@@ -753,10 +778,10 @@ def cmd_vol(a):
                 s = drone.read_sensors()
                 v = getattr(s, 'battery', 0) or 0
                 h = getattr(s, 'height', 0) or 0
-                deltas.append((getattr(s, 'delta_x', 0) or 0,
-                               getattr(s, 'delta_y', 0) or 0))
-                if surveille_flux and safety.flux_fige(deltas):
-                    etat['motif'] = 'flux fige'
+                x, y = enr.derive
+                if enr.recu_flux and safety.derive_excessive(x, y):
+                    etat['motif'] = (f'derive {max(abs(x), abs(y)):.2f} m'
+                                     f' au-dela de {safety.DERIVE_VOL_M} m')
                 elif v and v < safety.VBAT_PLANCHER:
                     etat['motif'] = f'batterie {v:.2f} V sous le plancher'
                 elif h > safety.HAUTEUR_MAX_M:
@@ -773,12 +798,13 @@ def cmd_vol(a):
         except KeyboardInterrupt:
             etat['motif'] = 'Ctrl+C'
         if etat['motif']:
-            # Landing normally beats cutting: emergency_stop drops the
-            # drone. But land() steers on the position estimate, so once the
-            # flow has frozen that estimate is already wrong and landing would
-            # fly the drone somewhere of its own choosing. Then a short drop
-            # is the lesser evil, which is why 'flux fige' cuts.
-            coupe = etat['motif'] in ('x', 'Ctrl+C', 'flux fige')
+            # Landing normally beats cutting: emergency_stop drops the drone.
+            # But land() flies to a target and keeps correcting on the way, so
+            # a drone already travelling would carry on travelling, towards
+            # whatever it is heading for. From 0.2 m a short drop is the lesser
+            # evil, which is why a drift cuts.
+            coupe = (etat['motif'] in ('x', 'Ctrl+C')
+                     or etat['motif'].startswith('derive'))
             print(f"\n[STOP] {etat['motif']} ->"
                   f" {'coupure' if coupe else 'atterrissage'}")
             try:

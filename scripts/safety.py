@@ -6,6 +6,7 @@ different ceilings. These values are the operator's, do not change them.
 """
 import os
 import sys
+import time
 
 IP = '192.168.43.42'
 URI = f'udp://{IP}'
@@ -50,30 +51,56 @@ REGLAGES_VOL = {'stabilizer.estimator': '2', 'posCtlPid.thrustMin': '8000',
                 'kalman.pNAcc_xy': '0.3', 'kalman.pNAcc_z': '0.5'}
 
 
+# Switching stabilizer.estimator leaves the Kalman running on the state it
+# inherited from the complementary filter, and it never recovers. Measured
+# 2026-12-05, drone held still 20 s over a lit floor, link kept alive: 76.9 m
+# of drift in x and 46.9 m in y after the switch alone, 0.052 m and 0.054 m
+# with the reset below. A position that wrong steers takeoff into a wall.
+DELAI_RESET_S = 0.3        # the firmware clears the filter on the 1 it reads
+CONVERGENCE_S = 2.0        # then it needs this long before x/y are stable
+
+
+def reinitialiser_estimateur(cf):
+    cf.param.set_value('kalman.resetEstimation', '1')
+    time.sleep(DELAI_RESET_S)
+    cf.param.set_value('kalman.resetEstimation', '0')
+    time.sleep(CONVERGENCE_S)
+
+
 def appliquer_reglages(cf):
     for nom, valeur in REGLAGES_VOL.items():
         cf.param.set_value(nom, valeur)
+    reinitialiser_estimateur(cf)
 
 
-# A live flow sensor never holds an exact zero for long, not even held still:
-# there is always noise. A sustained perfect zero while squal still reports
-# texture means the sensor has frozen. Measured 2026-12-05: deltas at exactly
-# 0 for 12 s with squal 12-28, and the module's LEDs told nothing, the
-# firmware driving no LED ring (deck.bcLedRing = 0). Nothing else catches it.
-FLUX_FIGE_N = 20          # consecutive exact zeros that count as frozen
-SQUAL_MINI = 30           # below this the surface is too poor to trust
+# The PMW3901 does not report motion on every period: measured 2026-12-05
+# while the drone was moved by hand, exact (0, 0) ran for 28 samples in a row,
+# 2.8 s, on a healthy sensor. Counting consecutive zeros therefore cannot
+# detect a frozen sensor at any useful threshold, and a guard built on it
+# cuts the motors in a good hover. Do not reintroduce one.
+#
+# squal does not qualify the sensor either: the same session read 46 lying on
+# the floor, out of the sensor's focus range, and 32 in the air inside it.
+SQUAL_MINI = 30           # informative only, not a go/no-go
+
+# Calibrated on 2026-12-05, same drone, same floor: a healthy sensor moved by
+# hand summed 438 units of deltaX over ten seconds, a frozen one summed 7.
+FLUX_MINI = 50            # total |dx|+|dy| expected over a hand-movement test
+
+# A drone held in the hand cannot travel tens of metres. Anything past this is
+# the estimator diverging, not the drone moving, and must not read as healthy.
+DERIVE_MAX_M = 2.0
+
+# What a hover is allowed to wander before the flight is cut. The hazard is
+# the wall, not the sensor, and this is the only quantity that sees it coming.
+# Reference measured 2026-12-05, drone held still 20 s with the filter reset:
+# 0.052 m in x, 0.054 m in y. A 3 s hover at 0.2 m in a 2 m clear zone leaves
+# room for this much.
+DERIVE_VOL_M = 0.30
 
 
-def flux_fige(deltas):
-    """True when the last FLUX_FIGE_N samples are all exactly (0, 0).
-
-    `deltas` is a sequence of (dx, dy). Caller decides what to do: on the
-    ground refuse to lift, in flight cut rather than land, because land()
-    steers on the position estimate that a frozen flow has already corrupted.
-    """
-    recents = list(deltas)[-FLUX_FIGE_N:]
-    return len(recents) >= FLUX_FIGE_N and all(
-        dx == 0 and dy == 0 for dx, dy in recents)
+def derive_excessive(x, y):
+    return max(abs(x), abs(y)) > DERIVE_VOL_M
 
 
 class Refus(Exception):
