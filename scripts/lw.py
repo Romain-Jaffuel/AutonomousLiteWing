@@ -824,6 +824,66 @@ def cmd_cam(a):
     return 1 if echecs else 0
 
 
+# --- telemetrie -------------------------------------------------------------
+PORT_TELEMETRIE = 5601
+TELEMETRIE = {'module': (50, ['range.zrange', 'motion.squal', 'motion.deltaX',
+                              'motion.deltaY', 'pm.vbat']),
+              'position': (50, ['stateEstimate.x', 'stateEstimate.y', 'stateEstimate.z'])}
+
+
+def cmd_telemetrie(a):
+    """Stream the position module's readings to vision.py, read-only.
+
+    vision.py runs in its own environment, without cflib, and only one
+    process may hold the drone's link: this one holds it, logs, and sends
+    each update as JSON over local UDP. No motor command is ever sent.
+    """
+    import json
+    import socket
+    from cflib.crazyflie.log import LogConfig
+
+    envoi, dest = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), ('127.0.0.1', a.port)
+    etat, blocs = {}, []
+
+    def recu(ts, data, lc):
+        etat.update(data)
+        etat['t'] = time.time()
+        envoi.sendto(json.dumps(etat).encode(), dest)
+
+    cf = connecter(attente_toc=3.0)
+    try:
+        for nom, (periode, variables) in TELEMETRIE.items():
+            b = LogConfig(name=nom, period_in_ms=periode)
+            for v in variables:
+                b.add_variable(v)
+            b.data_received_cb.add_callback(recu)
+            cf.log.add_config(b)
+            b.start()
+            blocs.append(b)
+        print(f'telemetrie -> {dest[0]}:{dest[1]}, Ctrl+C pour arreter')
+        fin = time.time() + a.duree if a.duree else float('inf')
+        while time.time() < fin:
+            time.sleep(2)
+            if etat:
+                print(f"  hauteur {etat.get('range.zrange', 0):.0f} mm, squal"
+                      f" {etat.get('motion.squal', 0):.0f}, batterie"
+                      f" {etat.get('pm.vbat', 0):.2f} V", flush=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for b in blocs:
+            try:
+                b.stop()
+                b.delete()
+            except Exception:
+                pass
+        try:
+            cf.close_link()
+        except Exception:
+            pass
+    return 0
+
+
 # --- voir -------------------------------------------------------------------
 def cmd_voir(a):
     import analyse
@@ -892,6 +952,11 @@ def main():
     c.add_argument('--leds', action='store_true',
                    help='allumer les LED du module en fin de test (diagnostic)')
     c.set_defaults(fn=cmd_check)
+
+    t = sous.add_parser('telemetrie', help='mesures du module vers vision.py, sans moteur')
+    t.add_argument('--port', type=int, default=PORT_TELEMETRIE)
+    t.add_argument('--duree', type=float, default=0, help='secondes, 0 = jusqu a Ctrl+C')
+    t.set_defaults(fn=cmd_telemetrie)
 
     m = sous.add_parser('cam', help='flux camera et cout sur le lien du drone')
     m.add_argument('--url', default='http://192.168.43.50:81/stream')

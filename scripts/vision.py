@@ -68,7 +68,8 @@ class Source:
         # Camera's own health (/etat): temperature, signal, fps. Polled, not
         # per frame: it changes slowly and costs a round trip.
         self.etat_camera, self.t_etat = None, 0.0
-        threading.Thread(target=self._lire, daemon=True).start()
+        self.lecteur = threading.Thread(target=self._lire, daemon=True)
+        self.lecteur.start()
         if str(src).startswith('http'):
             threading.Thread(target=self._sonder_http, args=(src,), daemon=True).start()
 
@@ -163,9 +164,11 @@ class Source:
             return self.image, self.pleine, self.t, self.n
 
     def fermer(self):
+        # Release only once the reader is out of read(): releasing under it
+        # threw from inside OpenCV at every shutdown on the Wi-Fi stream.
         self.actif = False
+        self.lecteur.join(timeout=2.0)
         if self.serie:
-            time.sleep(0.2)                         # let the reader thread finish
             self.serie.close()
         else:
             self.cap.release()
@@ -433,8 +436,8 @@ def disposition(rr, largeur, hauteur, seuil):
     fenetre = rrb.VisibleTimeRange(
         't', start=rrb.TimeRangeBoundary.cursor_relative(seconds=-20),
         end=rrb.TimeRangeBoundary.cursor_relative())
-    # Column shares fit a 4:3 image at full height on a 16:10 screen, so the
-    # camera fills its panel instead of floating between white bands.
+    # Video on three quarters of the width, its readings burnt into the frame
+    # like an analog FPV OSD; status and curves in the narrow column.
     rr.send_blueprint(rrb.Blueprint(
         rrb.Horizontal(
             rrb.Spatial2DView(origin='camera/image', name='Camera'),
@@ -446,8 +449,8 @@ def disposition(rr, largeur, hauteur, seuil):
                                    time_ranges=fenetre),
                 rrb.TimeSeriesView(origin='plots/performance', name='Performance',
                                    time_ranges=fenetre),
-                row_shares=[0.62, 1, 1, 1]),
-            column_shares=[2.3, 1]),
+                row_shares=[0.7, 1, 1, 1]),
+            column_shares=[3, 1]),
         rrb.TimePanel(state='collapsed'),
         collapse_panels=True))
     for chemin, nom in SERIES.items():
@@ -461,31 +464,144 @@ SERIES = {'plots/obstacle/left': 'Left', 'plots/obstacle/center': 'Center',
           'plots/performance/latency': 'Frame latency (ms)'}
 ETATS = {'SUIVRE': 'FOLLOW', 'TOURNER': 'TURN', 'HOLD': 'HOLD'}
 
-COULEURS = {'cible': (255, 159, 28), 'autre': (200, 200, 200),
-            'libre': (64, 192, 87), 'bloque': (250, 82, 82)}
+class Telemetrie:
+    """Position-module readings from `lw.py telemetrie`, over local UDP: this
+    environment has no cflib, and only one process may hold the drone."""
+
+    def __init__(self, port=5601):
+        import socket
+        self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.s.bind(('127.0.0.1', port))
+        self.s.settimeout(0.5)
+        self.dernier = {}
+        threading.Thread(target=self._lire, daemon=True).start()
+
+    def _lire(self):
+        while True:
+            try:
+                self.dernier = json.loads(self.s.recv(4096))
+            except (OSError, ValueError):
+                continue
+
+    def etat(self):
+        """The latest readings, or None once they are over a second old."""
+        d = self.dernier
+        return d if d and time.time() - d.get('t', 0) < 1.0 else None
 
 
-def montrer(rr, t, img, carte, vus, cible_id, obst, marques, ligne, seuil):
-    rr.set_time('t', duration=t)
-    h, w = img.shape[:2]
-    # JPEG: raw frames came to 12 MB/s.
-    rr.log('camera/image', rr.Image(img, color_model='BGR').compress(jpeg_quality=80))
-    rr.log('camera/image/detections', rr.Boxes2D(
-        array=np.array([q['xyxy'] for q in vus]).reshape(-1, 4),
-        array_format=rr.Box2DFormat.XYXY,
-        labels=[f"{q['classe']} {q['m']:.1f} m" for q in vus],
-        colors=[COULEURS['cible'] if q['personne'] and q['id'] == cible_id
-                else COULEURS['autre'] for q in vus]))
-    rr.log('camera/image/secteurs', rr.Boxes2D(
-        mins=[(i * w / 3 + 2, h * 0.2) for i in range(3)],
-        sizes=[(w / 3 - 4, h * 0.6)] * 3,
-        colors=[COULEURS['libre'] if obst[n]['libre'] else COULEURS['bloque'] for n in SECTEURS]))
-    if marques:
-        rr.log('camera/image/marqueur', rr.LineStrips2D(
-            [np.vstack([c, c[:1]]) for c, _ in marques],
-            labels=[f'{z:.2f} m' for _, z in marques], colors=COULEURS['libre']))
+BLANC, NOIR, ROUGE = (255, 255, 255), (0, 0, 0), (40, 40, 235)   # BGR
+
+
+def osd(img, vus, cible_id, obst, marques, ligne, tele=None):
+    """Readings burnt into the frame, analog FPV OSD style: white text with a
+    black outline, a small reticle, red only for alerts.
+
+    Fixed grid, two rows at the top and two at the bottom, each block with a
+    width budget it is shrunk to fit, so nothing overlaps. Camera-seen
+    distances ahead (CAM DIST) are kept apart from the position module's
+    readings (MODULE): the camera measures no altitude. Detections and
+    markers come in 320-wide coordinates and are scaled.
+    """
+    vue = img.copy()
+    h, w = vue.shape[:2]
+    k, e = w / 320.0, w / 640.0
+    police = cv2.FONT_HERSHEY_SIMPLEX
+    m = 14 * e
+
+    trait = max(1, round(1.6 * e))
+    contour = [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy]
+
+    def ecrire(morceaux, x, y, taille, largeur_max, droite=False):
+        """Coloured pieces on one line, shrunk to fit largeur_max.
+
+        OpenCV spaces glyphs by stroke thickness, so an outline drawn thicker
+        than the fill sat offset like a shadow: it is the same stroke, drawn
+        one pixel off in eight directions, under the fill.
+        """
+        taille *= e
+        texte = ''.join(t for t, _ in morceaux)
+        large = cv2.getTextSize(texte, police, taille, trait)[0][0]
+        if large > largeur_max:
+            taille *= largeur_max / large
+            large = largeur_max
+        if droite:
+            x -= large
+        for t, c in morceaux:
+            for dx, dy in contour:
+                cv2.putText(vue, t, (int(x) + dx, int(y) + dy), police, taille, NOIR, trait, cv2.LINE_AA)
+            cv2.putText(vue, t, (int(x), int(y)), police, taille, c, trait, cv2.LINE_AA)
+            x += cv2.getTextSize(t, police, taille, trait)[0][0]
+
+    def cadre(x1, y1, x2, y2, ep):
+        cv2.rectangle(vue, (x1, y1), (x2, y2), NOIR, ep + 2, cv2.LINE_AA)
+        cv2.rectangle(vue, (x1, y1), (x2, y2), BLANC, ep, cv2.LINE_AA)
+
+    # Labels go inside their box, kept clear of the top and bottom rows.
+    haut, bas = 72 * e, h - 62 * e
+    for q in vus:
+        x1, y1, x2, y2 = (q['xyxy'] * k).astype(int)
+        cible = q['personne'] and q['id'] == cible_id
+        cadre(x1, y1, x2, y2, 3 if cible else 1)
+        ecrire([(f"{'TGT' if cible else q['classe'].upper()} {q['m']:.1f}M", BLANC)],
+               max(x1 + 4, m), min(max(y1 + 18 * e, haut), bas), 0.45, max(x2 - x1 - 8, 60 * e))
+    for c4, z in marques:
+        pts = (c4 * k).astype(np.int32)
+        cv2.polylines(vue, [pts], True, BLANC, 2, cv2.LINE_AA)
+        ecrire([(f'ARUCO {z:.2f}M', BLANC)], pts[:, 0].min(),
+               min(pts[:, 1].max() + 18 * e, bas), 0.45, w / 3)
+
+    cx, cy, r = w // 2, h // 2, int(14 * e)
+    for a, b in (((cx - r, cy), (cx - r // 3, cy)), ((cx + r // 3, cy), (cx + r, cy)),
+                 ((cx, cy - r), (cx, cy - r // 3)), ((cx, cy + r // 3), (cx, cy + r))):
+        cv2.line(vue, a, b, NOIR, 4, cv2.LINE_AA)
+        cv2.line(vue, a, b, BLANC, 2, cv2.LINE_AA)
+    # The obstacle alert has the top centre to itself, between the two
+    # corner blocks, where no detection label is allowed.
+    if not obst['centre']['libre']:
+        large = cv2.getTextSize('OBSTACLE', police, 0.8 * e, trait)[0][0]
+        ecrire([('OBSTACLE', ROUGE)], cx - large / 2, 30 * e, 0.8, w / 3 - 2 * m)
+
+    def v(cle, fmt):
+        x = ligne.get(cle, '')
+        return fmt.format(x) if x not in ('', None) else '--'
+
+    moitie = w / 3 - m
+    # Top rows: state and commands left, camera health right.
+    ecrire([(ETATS.get(ligne['etat'], ligne['etat']), BLANC)], m, 30 * e, 0.8, moitie)
+    bat = f"  BAT {tele['pm.vbat']:.2f}V" if tele and 'pm.vbat' in tele else ''
+    ecrire([(f"VX {ligne['avance']:+.2f}  YAW {ligne['lacet']:+.0f}{bat}", BLANC)],
+           m, 54 * e, 0.5, moitie)
+    chaud = ligne.get('temp_c', '') not in ('', None) and ligne['temp_c'] >= 75
+    ecrire([(f"CAM {v('temp_c', '{:.0f}C')}  {v('rssi_dbm', '{}DBM')}", ROUGE if chaud else BLANC)],
+           w - m, 30 * e, 0.5, moitie, droite=True)
+    ecrire([(f"{ligne['fps']}FPS  {ligne['traitement_ms']:.0f}MS", BLANC)],
+           w - m, 54 * e, 0.5, moitie, droite=True)
+
+    # Second row from the bottom: the position module, across the width.
+    if tele is None:
+        ecrire([('MODULE  NO LINK (lw.py telemetrie)', ROUGE)], m, h - m - 26 * e, 0.5, w - 2 * m)
     else:
-        rr.log('camera/image/marqueur', rr.Clear(recursive=False))
+        sq = tele.get('motion.squal', 0)
+        ecrire([(f"MODULE  ALT TOF {tele.get('range.zrange', 0) / 1000:.2f}M"
+                 f"  EST {tele.get('stateEstimate.z', 0):.2f}M  ", BLANC),
+                (f"SQ {sq:.0f}", ROUGE if sq == 0 else BLANC),
+                (f"  X {tele.get('stateEstimate.x', 0):+.1f}  Y {tele.get('stateEstimate.y', 0):+.1f}",
+                 BLANC)], m, h - m - 26 * e, 0.5, w - 2 * m)
+    # Bottom row: what the camera sees ahead, then target and latency.
+    morceaux = [('CAM DIST ', BLANC)]
+    for nom, lettre in zip(SECTEURS, 'LCR'):
+        morceaux.append((f" {lettre} {obst[nom]['m']:.1f}", BLANC if obst[nom]['libre'] else ROUGE))
+    ecrire(morceaux, m, h - m, 0.55, w * 0.58 - m)
+    ecrire([(f"TGT {v('cible_m', '{:.1f}M')}  LAT {ligne['age_ms']:.0f}MS", BLANC)],
+           w - m, h - m, 0.55, w * 0.38 - m, droite=True)
+    return vue
+
+
+def montrer(rr, t, img, carte, vus, cible_id, obst, marques, ligne, seuil, tele=None):
+    rr.set_time('t', duration=t)
+    # JPEG: raw frames came to 12 MB/s.
+    rr.log('camera/image', rr.Image(osd(img, vus, cible_id, obst, marques, ligne, tele),
+                                    color_model='BGR').compress(jpeg_quality=85))
 
     for n, cote in zip(SECTEURS, ('left', 'center', 'right')):
         rr.log(f'plots/obstacle/{cote}', rr.Scalars(obst[n]['m']))
@@ -643,6 +759,7 @@ def main():
     t0 = time.perf_counter()
     dernier_n, cible_id, cadence, t_apercu = 0, None, [], 0.0
     pc = Machine(src)
+    tele = Telemetrie()
     try:
         while True:
             k = touche()
@@ -702,7 +819,8 @@ def main():
             ecr.writerow(ligne)
 
             if rr:
-                montrer(rr, fin - t0, img, carte, vus, cible_id, obst, marques, ligne, a.seuil)
+                montrer(rr, fin - t0, pleine, carte, vus, cible_id, obst, marques, ligne, a.seuil,
+                        tele.etat())
 
             if a.apercu and fin - t_apercu >= 1.0:
                 t_apercu = fin
