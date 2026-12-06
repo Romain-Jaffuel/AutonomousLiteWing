@@ -127,6 +127,18 @@ SILENCE_FLUX_S = 0.5       # in flight, this long without a packet blinds it
 # climb needs to get going.
 MARGE_HAUTEUR_M = 0.25
 
+# How a guard stops a flight. Never a dead cut: that drops whatever is in the
+# air. emergency_stop stays only as the backstop if the descent itself fails.
+#
+# The descent commands thrust directly, not a height and not a velocity.
+# send_hover_setpoint's vx/vy are velocity commands that the firmware closes
+# on the flow-derived estimate, which is exactly what may be wrong when a
+# guard fires; high_level_commander.land flies to a target and keeps
+# correcting x/y on the way, so a drone already travelling carries on. A bare
+# thrust ramp uses the attitude loop alone, on the IMU, which always works.
+DUREE_DESCENTE_S = 0.8     # from the thrust in use down to 0
+POUSSEE_DESCENTE_MINI = 0  # the firmware's own floor is 10001, below it cuts
+
 
 class Refus(Exception):
     """A requested value falls outside the limits above."""

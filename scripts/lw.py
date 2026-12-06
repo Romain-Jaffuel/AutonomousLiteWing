@@ -147,6 +147,7 @@ class Enregistreur:
         # flux block and nowhere else, and nothing else sees a hover walk away.
         self.derive = (0.0, 0.0)
         self.assiette = (0.0, 0.0)
+        self.poussee = 0            # what the firmware is applying right now
         self.recu_flux = False
         self.vu_flux = 0.0          # PC clock of the last flux packet
 
@@ -166,6 +167,8 @@ class Enregistreur:
             self.vu_flux = time.time()
         if 'stabilizer.roll' in data:
             self.assiette = (data['stabilizer.roll'], data['stabilizer.pitch'])
+        if 'stabilizer.thrust' in data:
+            self.poussee = data['stabilizer.thrust']
 
     def demarrer(self):
         from cflib.crazyflie.log import LogConfig
@@ -692,13 +695,44 @@ def cmd_check(a):
 
 
 # --- vol --------------------------------------------------------------------
+def descendre(drone, cf, poussee):
+    """Take the link back from the firmware and bring the thrust down to 0.
+
+    In firmware mode takeoff and hover send nothing themselves: they start a
+    trajectory and then wait on _flight_active, so clearing it hands the link
+    over within 0.1 s with nobody fighting for it. The ramp that follows uses
+    the attitude loop alone, which depends neither on the flow nor on the
+    position estimate - the two things that may be wrong when a guard fires.
+    """
+    drone._flight_active = False
+    try:
+        cf.high_level_commander.stop()
+    except Exception as e:
+        print(f'[AVERTISSEMENT] high level commander : {e}')
+    if poussee <= 0:
+        print('[AVERTISSEMENT] poussee en cours inconnue : coupure directe')
+        return False
+    debut = time.time()
+    while True:
+        reste = 1.0 - (time.time() - debut) / safety.DUREE_DESCENTE_S
+        if reste <= 0:
+            break
+        cf.commander.send_setpoint(0, 0, 0, safety.borner(poussee * reste))
+        time.sleep(safety.PAS_SETPOINT)
+    for _ in range(5):
+        cf.commander.send_setpoint(0, 0, 0, safety.POUSSEE_DESCENTE_MINI)
+        time.sleep(safety.PAS_SETPOINT)
+    return True
+
+
 def cmd_vol(a):
     """Short supervised hover through the official library.
 
     NOT YET FLOWN. The library is blocking: takeoff() and hover() do not
     return until they are done, so the limits it does not enforce are policed
-    from this thread while the flight runs in another, and any violation calls
-    emergency_stop().
+    from this thread while the flight runs in another. A violation never drops
+    the drone: it either lands or descends on thrust, and emergency_stop is
+    kept as the backstop for when the descent itself cannot be started.
 
     A thrust ceiling is deliberately absent: the library flies with
     send_hover_setpoint, which carries an altitude and no thrust, so there is
@@ -721,7 +755,9 @@ def cmd_vol(a):
 
     print(f'Vol : {a.hauteur:.2f} m pendant {a.duree:.1f} s,'
           f' trim roll {a.trim_roll:+.2f} pitch {a.trim_pitch:+.2f}')
-    print('/!\\ zone degagee. Ctrl+C coupe, x coupe, toute touche fait atterrir.')
+    print('/!\\ zone degagee. x = atterrissage rapide en'
+          f' {safety.DUREE_DESCENTE_S:.1f} s, Ctrl+C coupe tout,'
+          ' toute autre touche fait atterrir.')
     if not a.oui:
         for i in (5, 4, 3, 2, 1):
             print(f'  demarrage dans {i}')
@@ -742,8 +778,11 @@ def cmd_vol(a):
             etat['fini'] = True
 
     code, enr = 0, None
-    with LiteWing(ip=safety.IP) as drone:
+    with LiteWing(ip=safety.IP, install_signal_handler=False) as drone:
         drone.thrust_base = safety.POUSSEE_BASE    # sent by connect()
+        # Belt and braces: if a future version starts that listener anyway, it
+        # would drain the console and x would never reach the supervisor.
+        drone._land_key_active = False
         drone.connect()
         drone.hover_trim_roll = a.trim_roll
         drone.hover_trim_pitch = a.trim_pitch
@@ -768,11 +807,12 @@ def cmd_vol(a):
             print('[AVERTISSEMENT] connexion interne introuvable :'
                   ' vol sans enregistrement')
 
-        # No flight without the blocks the guards read: flux carries the
-        # position estimate, etat the attitude. A guard whose data never
-        # arrives is not a guard, and nothing else sees the drone leaving.
+        # No flight without the blocks this depends on: flux carries the
+        # position estimate, etat the attitude, moteurs the thrust in use,
+        # without which a stop cannot descend and falls back to cutting. A
+        # guard whose data never arrives is not a guard.
         ouverts = {b.name for b in enr.ouverts} if enr is not None else set()
-        absents = {'flux', 'etat'} - ouverts
+        absents = {'flux', 'etat', 'moteurs'} - ouverts
         if absents:
             print(f"[STOP] bloc(s) {', '.join(sorted(absents))} non ouvert(s) :"
                   ' derive ou assiette non surveillee, vol annule')
@@ -835,21 +875,29 @@ def cmd_vol(a):
         except KeyboardInterrupt:
             etat['motif'] = 'Ctrl+C'
         if etat['motif']:
-            # Landing normally beats cutting: emergency_stop drops the drone.
-            # But land() flies to a target and keeps correcting on the way, so
-            # a drone already travelling would carry on travelling, towards
-            # whatever it is heading for. From 0.2 m a short drop is the lesser
-            # evil, which is why a drift cuts.
-            coupe = (etat['motif'] in ('x', 'Ctrl+C')
-                     or etat['motif'].startswith(('derive', 'assiette',
-                                                  'flux muet')))
-            print(f"\n[STOP] {etat['motif']} ->"
-                  f" {'coupure' if coupe else 'atterrissage'}")
+            # Nothing here drops the drone. land() is trusted only when the
+            # estimate it steers on is not itself the reason for stopping;
+            # every other case descends on thrust alone. Ctrl+C included: an
+            # operator pressing it wants the drone down, not broken.
+            # Ctrl+C is the panic key and cuts, by the operator's choice. x is
+            # a fast landing: thrust to 0 in DUREE_DESCENTE_S, level, steering
+            # on nothing, so a wrong estimate cannot lead it astray. The
+            # guards use that same descent. Anything unhurried lands.
+            coupe = etat['motif'] == 'Ctrl+C'
+            pose = etat['motif'] in ('touche', 'duree depassee')
+            action = ('coupure immediate' if coupe else
+                      'atterrissage' if pose else
+                      f'atterrissage rapide en {safety.DUREE_DESCENTE_S:.1f} s')
+            print(f"\n[STOP] {etat['motif']} -> {action}")
             try:
-                drone.emergency_stop() if coupe else drone.land()
+                if coupe:
+                    drone.emergency_stop()
+                elif pose:
+                    drone.land()
+                elif not descendre(drone, cf, enr.poussee):
+                    drone.emergency_stop()
             except Exception as e:
-                print(f'[ERREUR] atterrissage impossible ({e})'
-                      ' -> coupure de secours')
+                print(f'[ERREUR] descente impossible ({e}) -> coupure')
                 try:
                     drone.emergency_stop()
                 except Exception:
@@ -857,9 +905,9 @@ def cmd_vol(a):
             code = 1
         fil.join(timeout=3.0)
         if periodes:
-            # read_sensors is a blocking Wi-Fi round trip: the loop's real
-            # period, not the 0.05 s it sleeps, is what sets how far the drone
-            # travels between two checks.
+            # Measured 2026-12-06: read_sensors reads a cache and costs
+            # nothing, so this loop holds 20 Hz. The guards still react on the
+            # 100 ms log blocks, so the real worst case is about 150 ms.
             tri = sorted(periodes)
             print(f'Superviseur : periode mediane {tri[len(tri)//2]*1000:.0f} ms,'
                   f' pire {tri[-1]*1000:.0f} ms, {len(periodes)} tours')
