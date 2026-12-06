@@ -27,7 +27,15 @@ TRIM_MAX = 10.0
 
 # Battery, in volts, measured under load. The official library only reacts at
 # 3.0 V and auto-lands at 2.8 V, far below this pack's loaded floor.
-VBAT_PLANCHER = 3.40     # cut flight below this
+# Two thresholds, because the voltage means different things. In flight it is
+# a loaded voltage: measured 2026-12-06, a pack reading 3.91 V at rest fell to
+# 3.21 V under 49768 of thrust, 0.70 V of sag. A 3.40 V floor compared against
+# that would cut almost every climb, even on a healthy pack, so the in-flight
+# floor sits at 3.20 V - still well above the library's own 3.0 V warning and
+# 2.8 V auto-land. The pack is protected before takeoff instead, on a resting
+# voltage, which is the one that says how charged it is.
+VBAT_PLANCHER = 3.20     # in flight, under load: cut below this
+VBAT_REPOS_MINI = 3.80   # at rest, motors stopped: refuse to take off below
 VBAT_VERDICT = 3.70      # below this, no balance verdict: the motor spread
                          # grows as voltage drops at constant balance
 VBAT_COMPARABLE = 3.90   # below this, thrust figures are not comparable
@@ -56,9 +64,35 @@ TOUCHES_COUPURE = (b'x', b'X', b'\x1b')
 # estimator at 1, where the flow sensor is unused, and a hover thrust of
 # 24000 under this drone's ~35000 lift; the March 2026 build carried these.
 # The library itself resends thrustBase at connect, from its thrust_base.
-POUSSEE_BASE = 36000
+# The altitude controller's feed-forward: where it starts before it
+# corrects. Measured in sustained flight on 2026-12-06, the thrust it
+# actually settled on was 40297 and 40859, so 36000 started well below
+# hover and the drone spent 0.55 s sliding on the floor before leaving
+# it - blind seconds, since the flow sensor cannot focus below 80 mm.
+POUSSEE_BASE = 38000
+# pNAcc_xy and pNAcc_z used to be forced to 0.3 and 0.5, below the firmware's
+# own 0.5 and 1.0. That is the filter's process noise: the lower it is, the
+# more it trusts its own prediction and the less it listens to the rangefinder
+# and the flow. Nothing documented those two values, and the symptom matched
+# them exactly - an estimated height at half the measured one and velocities
+# twenty times too small. The firmware's defaults are left alone now.
+# thrustBase is written here, not through the library: it only forwards
+# drone.thrust_base when ENABLE_FIRMWARE_PARAMS is true, and that defaults to
+# false, so setting it on the object changes nothing and the firmware keeps its
+# factory 24000. Sustained flight on 2026-12-06 needed 40297, 40859 and 41211,
+# so the altitude controller was starting 16000 counts under hover and had to
+# integrate its way up - the 0.55 s the drone spent sliding on the floor,
+# blind, before leaving it.
+# motion.adaptive makes the firmware inflate the flow measurement's assumed
+# noise as squal falls. In flight squal read 23 against 94 for the same drone
+# held 19 cm over the same cardboard, and at 23 the inflated noise is large
+# enough that the filter stops using the flow at all: on 2026-12-06 the
+# estimate moved 0.06 m while the drone crossed about a metre, with the height
+# estimate already verified correct. Fixed noise instead, so the measurement
+# keeps a constant weight.
 REGLAGES_VOL = {'stabilizer.estimator': '2', 'posCtlPid.thrustMin': '8000',
-                'kalman.pNAcc_xy': '0.3', 'kalman.pNAcc_z': '0.5'}
+                'posCtlPid.thrustBase': str(POUSSEE_BASE),
+                'motion.adaptive': '0'}
 
 
 # Switching stabilizer.estimator leaves the Kalman running on the state it

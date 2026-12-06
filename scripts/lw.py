@@ -138,14 +138,32 @@ class Arret(Exception):
 BLOCS = {
     'moteurs': (50, ['motor.m1', 'motor.m2', 'motor.m3', 'motor.m4',
                      'stabilizer.thrust']),
+    # zrange is what the rangefinder measures, stateEstimate.z what the filter
+    # believes. The firmware scales optical flow by the estimated height to
+    # turn it into a velocity, so if z lags the real height every lateral
+    # motion is underestimated by that ratio - the suspect for 0.15 m of
+    # estimate against 1.5 m of travel on 2026-12-06. Logging both side by
+    # side is what settles it.
     'etat': (100, ['pm.vbat', 'stabilizer.roll', 'stabilizer.pitch',
-                   'range.zrange']),
-    # squal, outlierCount and std are the flow sensor's own quality figures.
-    # A shiny or bare floor starves the sensor and the position estimate runs
-    # away; these are what a landing-on-loss rule will key off.
-    'flux': (100, ['motion.deltaX', 'motion.deltaY', 'motion.squal',
-                   'motion.outlierCount', 'motion.std',
-                   'stateEstimate.x', 'stateEstimate.y']),
+                   'range.zrange', 'stateEstimate.z']),
+    # 20 ms, not 100: the firmware reads the sensor near 100 Hz, so a 10 Hz log
+    # samples about one frame in ten and integrating it undercounts the travel
+    # by the same factor. vx and vy are what the filter believes the drone is
+    # doing, and on 2026-12-06 the estimate moved 0.1 m while the drone moved
+    # 1.5 m, so the fault sits between the sensor and the filter. motion.std
+    # is dropped: it read a constant 6.97 all evening, and the block has to
+    # stay under the 26 bytes a CRTP packet carries.
+    # kalman.inFlight gates the optical-flow update in this firmware: if it
+    # stays 0 the flow never corrects the filter, which would explain an
+    # estimate that moved 0.15 m while the drone moved 1.5 m. Measuring it at
+    # rest proves nothing, since the sensor is out of focus on the ground.
+    # motion.std is the weight the filter gives the flow: if it is inflated,
+    # the measurement is present and ignored, which looks exactly like a dead
+    # sensor from the outside. outlierCount and inFlight come out to make room
+    # - the first never left 0 or 1, the second was confirmed to reach 1.
+    'flux': (20, ['motion.deltaX', 'motion.deltaY', 'motion.squal',
+                  'motion.std', 'stateEstimate.x', 'stateEstimate.y',
+                  'stateEstimate.vx', 'stateEstimate.vy']),
 }
 
 
@@ -659,9 +677,12 @@ def cmd_check(a):
         r.append(('FAIL', 'batterie', 'pas de lecture'))
     else:
         etat = ('PASS' if min(v) >= safety.VBAT_COMPARABLE else
-                'FAIL' if min(v) < safety.VBAT_PLANCHER else 'WARN')
-        r.append((etat, 'batterie', f'{min(v):.2f} V (comparable >= '
-                  f'{safety.VBAT_COMPARABLE}, plancher {safety.VBAT_PLANCHER})'))
+                'FAIL' if min(v) < safety.VBAT_REPOS_MINI else 'WARN')
+        # Motors are stopped here, so this is a resting voltage and the resting
+        # threshold is the one that applies.
+        r.append((etat, 'batterie', f'{min(v):.2f} V au repos (comparable >= '
+                  f'{safety.VBAT_COMPARABLE}, minimum'
+                  f' {safety.VBAT_REPOS_MINI})'))
 
     # Height must not merely exist, it must move when the drone is lifted.
     h = [e['range.zrange'] for e in cap if e['range.zrange'] > 0]
@@ -909,6 +930,15 @@ def cmd_vol(a):
             print(f'[STOP] aucune donnee de flux apres'
                   f' {safety.ATTENTE_FLUX_S:.0f} s : la garde de derive'
                   ' serait desarmee, vol annule')
+            return 1
+
+        # Still at rest here: this is the resting voltage, and a tired pack
+        # sags 0.7 V under full thrust, so it would trip the in-flight floor
+        # within a second and the flight would be wasted anyway.
+        au_repos = getattr(drone.read_sensors(), 'battery', 0) or 0
+        if au_repos and au_repos < safety.VBAT_REPOS_MINI:
+            print(f'[STOP] batterie {au_repos:.2f} V au repos, minimum'
+                  f' {safety.VBAT_REPOS_MINI} V : recharge avant de voler')
             return 1
 
         plafond = min(a.hauteur + safety.MARGE_HAUTEUR_M, safety.HAUTEUR_MAX_M)
