@@ -599,8 +599,13 @@ def cmd_check(a):
                 manquants.append(f'{nom} ({type(e).__name__})')
 
         repos = _collecte(cf, 1.5, sacs)
-        print(f'>>> Leve et deplace le drone a la main {a.duree:.0f} s,'
-              ' au-dessus d une surface texturee et eclairee.')
+        # The height matters as much as the movement: squal measured 73-94 at
+        # 19 cm over the same cardboard and 21 at 58-129 cm, and the estimate
+        # only holds close in. Asking for movement without a height produced
+        # checks that failed on estime for the wrong reason.
+        print(f'>>> Leve le drone a 20-30 cm au-dessus du carton et deplace-le'
+              f' a la main {a.duree:.0f} s. Reste bas : plus haut le capteur'
+              ' perd la texture.')
         _collecte(cf, a.duree, sacs)
         if getattr(a, 'leds', False):
             leds_module(cf)
@@ -834,6 +839,10 @@ def cmd_vol(a):
 
         periodes = []          # the supervisor's real rate, measured not assumed
         drone.arm()
+        # Last thing before the trajectory starts: on the ground the estimate
+        # diverges at metres per second, so every second between the reset and
+        # the takeoff is drift the guards would read as a runaway.
+        safety.reinitialiser_estimateur(cf)
         fil = threading.Thread(target=voler, args=(drone,), daemon=True)
         debut = time.time()
         fil.start()
@@ -848,6 +857,7 @@ def cmd_vol(a):
                 x, y = enr.derive
                 roll, pitch = enr.assiette
                 muet = time.time() - enr.vu_flux
+                en_vol = h > safety.HAUTEUR_VOL_M
                 if safety.assiette_excessive(roll, pitch):
                     etat['motif'] = (f'assiette {max(abs(roll), abs(pitch)):.0f}'
                                      f' deg au-dela de'
@@ -855,7 +865,7 @@ def cmd_vol(a):
                 elif muet > safety.SILENCE_FLUX_S:
                     etat['motif'] = (f'flux muet depuis {muet:.1f} s :'
                                      ' garde de derive aveugle')
-                elif safety.derive_excessive(x, y):
+                elif en_vol and safety.derive_excessive(x, y):
                     etat['motif'] = (f'derive {max(abs(x), abs(y)):.2f} m'
                                      f' au-dela de {safety.DERIVE_VOL_M} m')
                 elif v and v < safety.VBAT_PLANCHER:
@@ -1088,7 +1098,9 @@ def main():
     r.set_defaults(fn=cmd_ramp)
 
     o = sous.add_parser('vol', help='vol stationnaire court par la bibliotheque')
-    o.add_argument('--hauteur', type=float, default=0.5, help='metres (defaut 0.5)')
+    o.add_argument('--hauteur', type=float, default=0.2,
+                   help='metres (defaut 0.2, la seule hauteur ou la position'
+                        ' estimee a ete mesuree fiable)')
     o.add_argument('--duree', type=float, default=3.0, help='secondes (defaut 3)')
     o.add_argument('--trim-roll', type=float, default=0.0, dest='trim_roll')
     o.add_argument('--trim-pitch', type=float, default=0.0, dest='trim_pitch')

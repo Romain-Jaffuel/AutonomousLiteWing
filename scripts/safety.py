@@ -35,7 +35,17 @@ VBAT_COMPARABLE = 3.90   # below this, thrust figures are not comparable
 
 VOL_MAX_S = 20.0         # the library does not bound flight duration
 MARGE_VOL_S = 3.0        # grace before the supervisor calls it overdue
-HAUTEUR_MAX_M = 2.0      # commanded height ceiling; the library has none
+# Nothing has been measured above 0.20 m, so nothing justifies flying higher.
+# What is measured, 2026-12-06, drone held 19 cm over lit cardboard with the
+# motors at 28000: the estimate drifted 0.54 m in x over 10.5 s, hand movement
+# included, so motor vibration alone costs less than that. That is the only
+# height where the position estimate has been checked under vibration.
+#
+# An attempt to check 63 cm, with the drone resting across two chairs, is NOT
+# evidence: it slid and then fell off, and a downward ToF reading cannot tell
+# a still drone from one sliding sideways - the height stays the same either
+# way. Do not read a drift figure from that run.
+HAUTEUR_MAX_M = 0.40     # commanded height ceiling; the library has none
 PAS_SETPOINT = 0.05      # 20 Hz, above the firmware's ~500 ms watchdog
 TIMEOUT_CONNEXION = 10.0
 
@@ -126,6 +136,15 @@ SILENCE_FLUX_S = 0.5       # in flight, this long without a packet blinds it
 # absolute ceiling: 2 m of room for a 0.2 m hover is ten times what a runaway
 # climb needs to get going.
 MARGE_HAUTEUR_M = 0.25
+
+# Below this the drone is not airborne: the PMW3901 cannot focus under about
+# 80 mm, so nothing corrects x/y and the estimate runs away on its own.
+# Measured 2026-12-06 with the drone on the floor, filter freshly reset:
+# 23.6 m of divergence in 6.5 s and 36.9 m in 8 s, about 4 m/s. That is the
+# state the drone is in when it takes off, so the drift guard must stay
+# disarmed until it is up, or it fires within the first second.
+HAUTEUR_VOL_M = 0.08
+
 
 # How a guard stops a flight. Never a dead cut: that drops whatever is in the
 # air. emergency_stop stays only as the backstop if the descent itself fails.
