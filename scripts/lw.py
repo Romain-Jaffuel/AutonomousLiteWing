@@ -146,7 +146,9 @@ class Enregistreur:
         # Last estimated position, read by vol's supervisor. It arrives in the
         # flux block and nowhere else, and nothing else sees a hover walk away.
         self.derive = (0.0, 0.0)
+        self.assiette = (0.0, 0.0)
         self.recu_flux = False
+        self.vu_flux = 0.0          # PC clock of the last flux packet
 
     def _horodatage(self, ms):
         """Seconds since the first packet, on the drone's clock. The PC clock
@@ -161,6 +163,9 @@ class Enregistreur:
         if 'stateEstimate.x' in data:
             self.derive = (data['stateEstimate.x'], data['stateEstimate.y'])
             self.recu_flux = True
+            self.vu_flux = time.time()
+        if 'stabilizer.roll' in data:
+            self.assiette = (data['stabilizer.roll'], data['stabilizer.pitch'])
 
     def demarrer(self):
         from cflib.crazyflie.log import LogConfig
@@ -419,6 +424,9 @@ def cmd_ramp(a):
             time.sleep(1)
 
     cf = connecter(attente_toc=3.0)
+    # The ramp logs stateEstimate, which means nothing unless the estimator is
+    # the one flight uses and its filter has been reset first.
+    safety.appliquer_reglages(cf)
     r = Rampe(cf, a.debut, a.fin, a.montee, a.descente, a.palier,
               a.trim_roll, a.trim_pitch, a.note)
     code = 0
@@ -760,32 +768,61 @@ def cmd_vol(a):
             print('[AVERTISSEMENT] connexion interne introuvable :'
                   ' vol sans enregistrement')
 
-        # No flight without the drift guard: the position estimate is the only
-        # thing that sees the drone heading for a wall, and it reaches us
-        # through this block alone.
-        if enr is None or not any(b.name == 'flux' for b in enr.ouverts):
-            print('[STOP] bloc flux non ouvert : la derive de position ne'
-                  ' serait pas surveillee, vol annule')
+        # No flight without the blocks the guards read: flux carries the
+        # position estimate, etat the attitude. A guard whose data never
+        # arrives is not a guard, and nothing else sees the drone leaving.
+        ouverts = {b.name for b in enr.ouverts} if enr is not None else set()
+        absents = {'flux', 'etat'} - ouverts
+        if absents:
+            print(f"[STOP] bloc(s) {', '.join(sorted(absents))} non ouvert(s) :"
+                  ' derive ou assiette non surveillee, vol annule')
             return 1
 
+        limite = time.time() + safety.ATTENTE_FLUX_S
+        while not enr.recu_flux and time.time() < limite:
+            time.sleep(0.05)
+        if not enr.recu_flux:
+            print(f'[STOP] aucune donnee de flux apres'
+                  f' {safety.ATTENTE_FLUX_S:.0f} s : la garde de derive'
+                  ' serait desarmee, vol annule')
+            return 1
+
+        plafond = min(a.hauteur + safety.MARGE_HAUTEUR_M, safety.HAUTEUR_MAX_M)
+        print(f'Gardes : derive {safety.DERIVE_VOL_M} m, assiette'
+              f' {safety.ASSIETTE_MAX_DEG:.0f} deg, plafond {plafond:.2f} m,'
+              f' batterie {safety.VBAT_PLANCHER} V')
+
+        periodes = []          # the supervisor's real rate, measured not assumed
         drone.arm()
         fil = threading.Thread(target=voler, args=(drone,), daemon=True)
         debut = time.time()
         fil.start()
         try:
             while not etat['fini']:
+                tour = time.time()
                 time.sleep(0.05)
                 s = drone.read_sensors()
+                periodes.append(time.time() - tour)
                 v = getattr(s, 'battery', 0) or 0
                 h = getattr(s, 'height', 0) or 0
                 x, y = enr.derive
-                if enr.recu_flux and safety.derive_excessive(x, y):
+                roll, pitch = enr.assiette
+                muet = time.time() - enr.vu_flux
+                if safety.assiette_excessive(roll, pitch):
+                    etat['motif'] = (f'assiette {max(abs(roll), abs(pitch)):.0f}'
+                                     f' deg au-dela de'
+                                     f' {safety.ASSIETTE_MAX_DEG:.0f}')
+                elif muet > safety.SILENCE_FLUX_S:
+                    etat['motif'] = (f'flux muet depuis {muet:.1f} s :'
+                                     ' garde de derive aveugle')
+                elif safety.derive_excessive(x, y):
                     etat['motif'] = (f'derive {max(abs(x), abs(y)):.2f} m'
                                      f' au-dela de {safety.DERIVE_VOL_M} m')
                 elif v and v < safety.VBAT_PLANCHER:
                     etat['motif'] = f'batterie {v:.2f} V sous le plancher'
-                elif h > safety.HAUTEUR_MAX_M:
-                    etat['motif'] = f'hauteur {h:.2f} m au-dessus du plafond'
+                elif h > plafond:
+                    etat['motif'] = (f'hauteur {h:.2f} m au-dessus de'
+                                     f' {plafond:.2f} m')
                 elif time.time() - debut > a.duree + safety.MARGE_VOL_S:
                     etat['motif'] = 'duree depassee'
                 else:
@@ -804,7 +841,8 @@ def cmd_vol(a):
             # whatever it is heading for. From 0.2 m a short drop is the lesser
             # evil, which is why a drift cuts.
             coupe = (etat['motif'] in ('x', 'Ctrl+C')
-                     or etat['motif'].startswith('derive'))
+                     or etat['motif'].startswith(('derive', 'assiette',
+                                                  'flux muet')))
             print(f"\n[STOP] {etat['motif']} ->"
                   f" {'coupure' if coupe else 'atterrissage'}")
             try:
@@ -818,6 +856,13 @@ def cmd_vol(a):
                     pass
             code = 1
         fil.join(timeout=3.0)
+        if periodes:
+            # read_sensors is a blocking Wi-Fi round trip: the loop's real
+            # period, not the 0.05 s it sleeps, is what sets how far the drone
+            # travels between two checks.
+            tri = sorted(periodes)
+            print(f'Superviseur : periode mediane {tri[len(tri)//2]*1000:.0f} ms,'
+                  f' pire {tri[-1]*1000:.0f} ms, {len(periodes)} tours')
         if enr is not None:
             enr.arreter()
 

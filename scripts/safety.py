@@ -103,6 +103,31 @@ def derive_excessive(x, y):
     return max(abs(x), abs(y)) > DERIVE_VOL_M
 
 
+# A hover sits within a few degrees. This is the "it is going over" threshold,
+# not a comfort limit: nothing watched attitude at all before, so a takeoff
+# that tipped was invisible to the supervisor while the drone travelled, and a
+# drone at 40 degrees covers the drift limit in a third of a second.
+ASSIETTE_MAX_DEG = 25.0
+
+
+def assiette_excessive(roll, pitch):
+    return max(abs(roll), abs(pitch)) > ASSIETTE_MAX_DEG
+
+
+# The drift guard is worth exactly as much as the stream feeding it. A log
+# block can open and deliver nothing at all: that happened on 2026-12-05 with
+# a half-dead link, and a flight would then have run with the guard silently
+# disarmed. So the data is required before takeoff, and its silence in flight
+# is itself a reason to cut.
+ATTENTE_FLUX_S = 3.0       # before arming, give up if nothing has arrived
+SILENCE_FLUX_S = 0.5       # in flight, this long without a packet blinds it
+
+# Height is bounded by the commanded height plus this, not only by the
+# absolute ceiling: 2 m of room for a 0.2 m hover is ten times what a runaway
+# climb needs to get going.
+MARGE_HAUTEUR_M = 0.25
+
+
 class Refus(Exception):
     """A requested value falls outside the limits above."""
 
