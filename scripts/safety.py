@@ -151,6 +151,10 @@ HAUTEUR_VOL_M = 0.08
 # with one motor saturated at 65535 against another at 11685. A takeoff is a
 # climb, not a jump, so the duration is always passed explicitly.
 DECOLLAGE_S = 1.5
+# Grace on top of that before a drone still on the floor counts as
+# sliding rather than climbing. Below 80 mm the flow sensor is out of
+# focus, so nothing sees it slide and no guard can catch it.
+MARGE_DECOLLAGE_S = 1.0
 
 # A check is only worth something while it is fresh, but chaining it into a
 # takeoff means lifting the drone by hand and putting it back down seconds

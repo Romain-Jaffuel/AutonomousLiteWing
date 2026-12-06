@@ -757,6 +757,42 @@ def descendre(drone, cf, poussee):
     return True
 
 
+def planer(cf, a, etat):
+    """Hold height on the rangefinder, attitude from the trim, nothing else.
+
+    send_zdistance_setpoint closes the altitude loop on the ToF and takes roll
+    and pitch from us, so no flow-derived velocity reaches the attitude
+    command. The drone drifts sideways, which ramp already showed is
+    survivable; what it cannot do is the mixer oscillation that saturated two
+    motors in 0.65 s on 2026-12-06. The firmware converts flow to velocity by
+    multiplying by height, and at takeoff the ToF reads a few millimetres, so
+    that conversion is degenerate exactly when the position loop needs it.
+    """
+    def envoyer(z):
+        cf.commander.send_zdistance_setpoint(a.trim_roll, a.trim_pitch, 0, z)
+
+    # The target goes out at once. zdistance is an absolute altitude command,
+    # so ramping it from 0 asks the firmware to stay on the ground: on
+    # 2026-12-06 the drone sat at 7-14 mm for a whole second, slid about a
+    # metre, and the flow sensor saw none of it because it cannot focus below
+    # about 80 mm. The firmware's own altitude controller shapes the climb.
+    debut = time.time()
+    while time.time() - debut < safety.DECOLLAGE_S + a.duree:
+        if etat['motif']:
+            return
+        envoyer(a.hauteur)
+        time.sleep(safety.PAS_SETPOINT)
+    debut = time.time()
+    while (t := time.time() - debut) < safety.DUREE_DESCENTE_S:
+        if etat['motif']:
+            return
+        envoyer(a.hauteur * (1 - t / safety.DUREE_DESCENTE_S))
+        time.sleep(safety.PAS_SETPOINT)
+    for _ in range(5):
+        cf.commander.send_setpoint(0, 0, 0, 0)
+        time.sleep(safety.PAS_SETPOINT)
+
+
 def cmd_vol(a):
     """Short supervised hover through the official library.
 
@@ -795,8 +831,10 @@ def cmd_vol(a):
 
     from litewing import LiteWing
 
-    print(f'Vol : {a.hauteur:.2f} m pendant {a.duree:.1f} s,'
+    print(f'Vol {a.mode} : {a.hauteur:.2f} m pendant {a.duree:.1f} s,'
           f' trim roll {a.trim_roll:+.2f} pitch {a.trim_pitch:+.2f}')
+    if a.mode == 'assiette':
+        print('Pas de tenue de position : il va deriver lateralement.')
     print('/!\\ zone degagee. x = atterrissage rapide en'
           f' {safety.DUREE_DESCENTE_S:.1f} s, Ctrl+C coupe tout,'
           ' toute autre touche fait atterrir.')
@@ -805,14 +843,18 @@ def cmd_vol(a):
             print(f'  demarrage dans {i}')
             time.sleep(1)
 
-    etat = {'motif': None, 'fini': False, 'cible_mm': 0}
+    etat = {'motif': None, 'fini': False, 'cible_mm': 0, 'decolle': False,
+            'origine': (0.0, 0.0)}
 
     def voler(drone):
         try:
             etat['cible_mm'] = int(a.hauteur * 1000)
-            drone.takeoff(height=a.hauteur, duration=safety.DECOLLAGE_S)
-            drone.hover(a.duree)
-            drone.land()
+            if a.mode == 'position':
+                drone.takeoff(height=a.hauteur, duration=safety.DECOLLAGE_S)
+                drone.hover(a.duree)
+                drone.land()
+            else:
+                planer(cf, a, etat)
         except Exception as e:
             etat['motif'] = etat['motif'] or f'erreur de vol : {e}'
         finally:
@@ -895,15 +937,35 @@ def cmd_vol(a):
                 roll, pitch = enr.assiette
                 muet = time.time() - enr.vu_flux
                 en_vol = h > safety.HAUTEUR_VOL_M
-                if safety.assiette_excessive(roll, pitch):
+                if en_vol and not etat['decolle']:
+                    etat['decolle'] = True
+                    # Drift is measured from where the drone actually left the
+                    # ground. Between the reset and that moment it sits below
+                    # the flow sensor's focus range and the estimate wanders:
+                    # measured 2026-12-06, 0.26 m of error already banked at
+                    # liftoff, enough to trip the guard on its own.
+                    etat['origine'] = (x, y)
+                # Still on the floor after the climb should be over means the
+                # drone is sliding, and the flow sensor cannot see it do that:
+                # it is out of focus below 80 mm, so no guard would catch the
+                # runaway. Stop instead of waiting for a wall.
+                if (not etat['decolle']
+                        and time.time() - debut > safety.DECOLLAGE_S
+                        + safety.MARGE_DECOLLAGE_S):
+                    etat['motif'] = (f'toujours a {h*1000:.0f} mm apres'
+                                     f' {time.time()-debut:.1f} s : il glisse')
+                elif safety.assiette_excessive(roll, pitch):
                     etat['motif'] = (f'assiette {max(abs(roll), abs(pitch)):.0f}'
                                      f' deg au-dela de'
                                      f' {safety.ASSIETTE_MAX_DEG:.0f}')
                 elif muet > safety.SILENCE_FLUX_S:
                     etat['motif'] = (f'flux muet depuis {muet:.1f} s :'
                                      ' garde de derive aveugle')
-                elif en_vol and safety.derive_excessive(x, y):
-                    etat['motif'] = (f'derive {max(abs(x), abs(y)):.2f} m'
+                elif en_vol and safety.derive_excessive(
+                        x - etat['origine'][0], y - etat['origine'][1]):
+                    dx = x - etat['origine'][0]
+                    dy = y - etat['origine'][1]
+                    etat['motif'] = (f'derive {max(abs(dx), abs(dy)):.2f} m'
                                      f' au-dela de {safety.DERIVE_VOL_M} m')
                 elif v and v < safety.VBAT_PLANCHER:
                     etat['motif'] = f'batterie {v:.2f} V sous le plancher'
@@ -1245,6 +1307,12 @@ def main():
     o.add_argument('--trim-roll', type=float, default=0.0, dest='trim_roll')
     o.add_argument('--trim-pitch', type=float, default=0.0, dest='trim_pitch')
     o.add_argument('--note', default='', help='champ libre repris dans summary.json')
+    o.add_argument('--mode', choices=('assiette', 'position'),
+                   default='assiette',
+                   help='assiette : altitude par le telemetre, assiette par le'
+                        ' trim, aucune boucle de position (defaut).'
+                        ' position : stationnaire tenu par le firmware,'
+                        ' instable au 06/12')
     o.add_argument('--sans-check', action='store_true', dest='sans_check')
     o.add_argument('--oui', action='store_true', help='sans compte a rebours')
     o.set_defaults(fn=cmd_vol)
