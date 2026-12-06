@@ -739,15 +739,21 @@ def descendre(drone, cf, poussee):
         print('[AVERTISSEMENT] poussee en cours inconnue : coupure directe')
         return False
     debut = time.time()
-    while True:
-        reste = 1.0 - (time.time() - debut) / safety.DUREE_DESCENTE_S
-        if reste <= 0:
-            break
-        cf.commander.send_setpoint(0, 0, 0, safety.borner(poussee * reste))
-        time.sleep(safety.PAS_SETPOINT)
-    for _ in range(5):
-        cf.commander.send_setpoint(0, 0, 0, safety.POUSSEE_DESCENTE_MINI)
-        time.sleep(safety.PAS_SETPOINT)
+    try:
+        while True:
+            reste = 1.0 - (time.time() - debut) / safety.DUREE_DESCENTE_S
+            if reste <= 0:
+                break
+            cf.commander.send_setpoint(0, 0, 0, safety.borner(poussee * reste))
+            time.sleep(safety.PAS_SETPOINT)
+        for _ in range(5):
+            cf.commander.send_setpoint(0, 0, 0, safety.POUSSEE_DESCENTE_MINI)
+            time.sleep(safety.PAS_SETPOINT)
+    except KeyboardInterrupt:
+        # Ctrl+C still means cut, it just must not take the recording with it:
+        # the flight where the attitude guard finally fired was lost that way.
+        print('[STOP] Ctrl+C pendant la descente -> coupure')
+        return False
     return True
 
 
@@ -934,7 +940,11 @@ def cmd_vol(a):
                 if coupe:
                     drone.emergency_stop()
                 elif pose:
-                    drone.land()
+                    try:
+                        drone.land()
+                    except KeyboardInterrupt:
+                        print('[STOP] Ctrl+C pendant l atterrissage -> coupure')
+                        drone.emergency_stop()
                 elif not descendre(drone, cf, enr.poussee):
                     drone.emergency_stop()
             except Exception as e:
@@ -965,6 +975,105 @@ def cmd_vol(a):
         analyse.resumer(dossier)
     print('Termine.')
     return code
+
+
+# --- helices ----------------------------------------------------------------
+MOTEURS_POSITION = {1: 'NE', 2: 'SE', 3: 'SO', 4: 'NO'}
+
+
+def cmd_helices(a):
+    """Run the firmware's own prop test, one motor at a time.
+
+    health.startPropTest spins each motor briefly and measures the vibration
+    it produces on each IMU axis. A motor that is commanded but produces
+    little vibration has a damaged prop, a slipping shaft or a worn motor, and
+    nothing else on this drone measures that: a per-motor spin only tells you
+    it turns, not how well. Added after a takeoff where m2 and m4 oscillated
+    in antiphase to saturation while the position estimate was healthy.
+    """
+    from cflib.crazyflie.log import LogConfig
+
+    print('/!\ les quatre moteurs vont tourner un par un.')
+    print('Pose le drone a plat sur une surface dure, ne le tiens pas :'
+          ' le firmware mesure les vibrations.')
+    if not a.oui:
+        for i in (5, 4, 3, 2, 1):
+            print(f'  demarrage dans {i}')
+            time.sleep(1)
+
+    cf = connecter(attente_toc=3.0)
+    sacs = {'x': [], 'y': []}
+    blocs = []
+    try:
+        for axe in ('X', 'Y'):
+            b = LogConfig(name=f'prop{axe}', period_in_ms=100)
+            for i in (1, 2, 3, 4):
+                b.add_variable(f'health.motorVar{axe}M{i}')
+            b.data_received_cb.add_callback(
+                lambda ms, data, lc, axe=axe:
+                sacs[axe.lower()].append(
+                    [data[f'health.motorVar{axe}M{i}'] for i in (1, 2, 3, 4)]))
+            cf.log.add_config(b)
+            b.start()
+            blocs.append(b)
+        b = LogConfig(name='propP', period_in_ms=100)
+        b.add_variable('health.motorPass')
+        reussite = []
+        b.data_received_cb.add_callback(
+            lambda ms, data, lc: reussite.append(int(data['health.motorPass'])))
+        cf.log.add_config(b)
+        b.start()
+        blocs.append(b)
+
+        time.sleep(1.0)
+        cf.param.set_value('health.startPropTest', '1')
+        print('Test en cours...')
+        time.sleep(a.duree)
+    finally:
+        for b in blocs:
+            try:
+                b.stop()
+                b.delete()
+            except Exception:
+                pass
+        try:
+            cf.close_link()
+        except Exception:
+            pass
+
+    if not sacs['x'] or not reussite:
+        print('FAIL  aucune donnee recue du test')
+        return 1
+    # the bitmask is cumulative: keep the last non-zero reading
+    masque = next((v for v in reversed(reussite) if v), 0)
+    vx = [max(l[i] for l in sacs['x']) for i in range(4)]
+    vy = [max(l[i] for l in sacs['y']) for i in range(4)]
+    print('')
+    echecs = []
+    for i in (1, 2, 3, 4):
+        ok = bool(masque & (1 << (i - 1)))
+        if not ok:
+            echecs.append(f'm{i}({MOTEURS_POSITION[i]})')
+        print(f"{'PASS' if ok else 'FAIL'}  m{i}({MOTEURS_POSITION[i]}) :"
+              f" vibration X {vx[i-1]:8.1f}  Y {vy[i-1]:8.1f}"
+              f"{'' if ok else '   <- trop'}")
+    # High variance is the fault, not low: this is a propeller balance test,
+    # and the firmware fails a motor whose vibration exceeds its threshold.
+    # Measured 2026-12-06: 0.1 on two motors against 3.1 and 3.3 on the other
+    # two, which were also the pair that oscillated to saturation in flight.
+    moy = [(x + y) / 2 for x, y in zip(vx, vy)]
+    if max(moy) > 0:
+        pire = max(range(4), key=lambda i: moy[i])
+        print('')
+        print(f'le plus desequilibre : m{pire+1}({MOTEURS_POSITION[pire+1]})'
+              f' a {moy[pire]:.1f} contre {min(moy):.1f} pour le plus sain')
+    if echecs:
+        print(f"FAIL - {', '.join(echecs)} : vibration excessive."
+              ' Helice voilee, fendue, mal emmanchee, ou un cheveu enroule'
+              ' sur l arbre.')
+        return 1
+    print('PASS - les quatre helices sont equilibrees')
+    return 0
 
 
 # --- cam --------------------------------------------------------------------
@@ -1159,6 +1268,13 @@ def main():
     t.add_argument('--port', type=int, default=PORT_TELEMETRIE)
     t.add_argument('--duree', type=float, default=0, help='secondes, 0 = jusqu a Ctrl+C')
     t.set_defaults(fn=cmd_telemetrie)
+
+    h = sous.add_parser('helices',
+                        help='test par moteur du firmware  [MOTEURS]')
+    h.add_argument('--duree', type=float, default=12.0,
+                   help='secondes d attente du test (defaut 12)')
+    h.add_argument('--oui', action='store_true', help='sans compte a rebours')
+    h.set_defaults(fn=cmd_helices)
 
     m = sous.add_parser('cam', help='flux camera et cout sur le lien du drone')
     m.add_argument('--url', default='http://192.168.43.50:81/stream')
