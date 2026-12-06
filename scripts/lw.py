@@ -25,6 +25,25 @@ logging.basicConfig(level=logging.ERROR)
 RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOSSIER_DATA = os.path.join(RACINE, 'data')
 DOSSIER_RUNS = os.path.join(DOSSIER_DATA, 'runs')
+# How vol knows a check passed, without running one itself seconds before
+# takeoff. A file, so the two commands stay independent processes.
+JETON_CHECK = os.path.join(DOSSIER_DATA, 'dernier-check')
+
+
+def _noter_check_reussi():
+    os.makedirs(DOSSIER_DATA, exist_ok=True)
+    with open(JETON_CHECK, 'w', encoding='utf-8') as f:
+        print(f'{time.time():.0f}', file=f)
+        print(f'{datetime.now():%Y-%m-%d %H:%M:%S}', file=f)
+
+
+def _age_dernier_check():
+    """Seconds since the last passing check, or None if there is none."""
+    try:
+        with open(JETON_CHECK, encoding='utf-8') as f:
+            return max(0.0, time.time() - float(f.readline().strip()))
+    except Exception:
+        return None
 
 
 def connecter(attente_toc=4.0):
@@ -692,6 +711,8 @@ def cmd_check(a):
     print(('FAIL - ' + f'{len(echecs)} verification(s) en echec') if echecs
           else 'PASS - pret pour un vol')
     code = 1 if echecs else 0
+    if code == 0:
+        _noter_check_reussi()
     if a.baseline:
         # the dump must not mask a failing check: keep the worse of the two
         print('')
@@ -749,12 +770,22 @@ def cmd_vol(a):
         raise safety.Refus(f'hauteur {a.hauteur} hors de '
                            f']0, {safety.HAUTEUR_MAX_M}] m')
 
+    # Deliberately does not run the check itself: that meant lifting the
+    # drone by hand and setting it down seconds before it took off.
     if not a.sans_check:
-        print('Pre-vol...')
-        if cmd_check(argparse.Namespace(duree=3.0, baseline=None)) != 0:
-            print('[STOP] check en echec, vol annule (--sans-check pour forcer)')
+        age = _age_dernier_check()
+        if age is None:
+            print('[STOP] aucun check reussi enregistre. Lance d abord :')
+            print('    uv run scripts/lw.py check --duree 8')
+            print('  (--sans-check pour passer outre)')
             return 1
-        print('')
+        if age > safety.VALIDITE_CHECK_S:
+            print(f'[STOP] dernier check reussi il y a {age/60:.0f} min,'
+                  f' au-dela de {safety.VALIDITE_CHECK_S/60:.0f} min.'
+                  ' Relance-le :')
+            print('    uv run scripts/lw.py check --duree 8')
+            return 1
+        print(f'Check reussi il y a {age:.0f} s.')
 
     from litewing import LiteWing
 
@@ -773,7 +804,7 @@ def cmd_vol(a):
     def voler(drone):
         try:
             etat['cible_mm'] = int(a.hauteur * 1000)
-            drone.takeoff(height=a.hauteur)
+            drone.takeoff(height=a.hauteur, duration=safety.DECOLLAGE_S)
             drone.hover(a.duree)
             drone.land()
         except Exception as e:

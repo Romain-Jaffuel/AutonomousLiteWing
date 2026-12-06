@@ -146,6 +146,19 @@ MARGE_HAUTEUR_M = 0.25
 HAUTEUR_VOL_M = 0.08
 
 
+# The library takes off in DEFAULT_TAKEOFF_DURATION = 0.1 s, which for a
+# 0.20 m target is a 2 m/s jump. On 2026-12-06 it launched the drone sideways
+# with one motor saturated at 65535 against another at 11685. A takeoff is a
+# climb, not a jump, so the duration is always passed explicitly.
+DECOLLAGE_S = 1.5
+
+# A check is only worth something while it is fresh, but chaining it into a
+# takeoff means lifting the drone by hand and putting it back down seconds
+# before it leaves the ground. The two are separate commands; this is how long
+# a passing check stays valid.
+VALIDITE_CHECK_S = 600.0
+
+
 # How a guard stops a flight. Never a dead cut: that drops whatever is in the
 # air. emergency_stop stays only as the backstop if the descent itself fails.
 #

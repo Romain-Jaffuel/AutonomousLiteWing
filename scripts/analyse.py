@@ -173,8 +173,14 @@ def resumer(dossier):
           f" {p.get('analyses', 0)} analyses (montee + palier)")
 
     if 'commande_max' in s:
-        print(f"  commande max {s['commande_max']}, thrust applique"
-              f" {s['thrust_max']:.0f}, ecart {s['ecart_collectif']:+.0f}")
+        # For a flight the commande column holds a target height in mm, so
+        # subtracting a thrust from it printed a meaningless 'ecart +40097'.
+        if s.get('mode') == 'vol':
+            print(f"  hauteur demandee {s['commande_max']} mm,"
+                  f" thrust applique {s['thrust_max']:.0f}")
+        else:
+            print(f"  commande max {s['commande_max']}, thrust applique"
+                  f" {s['thrust_max']:.0f}, ecart {s['ecart_collectif']:+.0f}")
         print(f"  PWM moteur max {s['pwm_max']} / {PWM_MAX}")
 
     if 'vbat_depart' in s:
