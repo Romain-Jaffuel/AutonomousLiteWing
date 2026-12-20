@@ -2009,8 +2009,12 @@ def cmd_radio(a):
             # cflib packs -pitch on the wire, so a positive argument here is
             # north. Roll is packed as is, and m1/m2 are the east pair taking
             # -roll, so a positive argument is east.
-            roulis = manche(carte, axes, 'pencher_cote') * safety.ANGLE_MAX_PILOTE
-            tangage = manche(carte, axes, 'pencher_avant') * safety.ANGLE_MAX_PILOTE
+            # The trim is added to the stick, not blended with it: it
+            # cancels a lean the drone has whatever the pilot asks for.
+            roulis = (manche(carte, axes, 'pencher_cote')
+                      * safety.ANGLE_MAX_PILOTE + a.trim_roll)
+            tangage = (manche(carte, axes, 'pencher_avant')
+                       * safety.ANGLE_MAX_PILOTE + a.trim_pitch)
             lacet = manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE
             monte = manche(carte, axes, 'monter')
             cmd['v'] = int(monte * (a.hauteur * 1000 if a.mode == 'hauteur'
@@ -2508,8 +2512,12 @@ def main():
                    help='metres (defaut 0.2, la seule hauteur ou la position'
                         ' estimee a ete mesuree fiable)')
     o.add_argument('--duree', type=float, default=3.0, help='secondes (defaut 3)')
-    o.add_argument('--trim-roll', type=float, default=0.0, dest='trim_roll')
-    o.add_argument('--trim-pitch', type=float, default=0.0, dest='trim_pitch')
+    o.add_argument('--trim-roll', type=float, dest='trim_roll',
+                   default=safety.TRIM_DERIVE_ROLL,
+                   help='degres vers l est, contre la derive ouest')
+    o.add_argument('--trim-pitch', type=float, dest='trim_pitch',
+                   default=safety.TRIM_DERIVE_PITCH,
+                   help='degres vers le sud, contre la derive nord')
     o.add_argument('--note', default='', help='champ libre repris dans summary.json')
     o.add_argument('--mode', choices=('assiette', 'position'),
                    default='assiette',
@@ -2553,6 +2561,12 @@ def main():
     u.set_defaults(fn=cmd_t1)
 
     rc = sous.add_parser('radio', help='piloter depuis la RadioMaster  [MOTEURS]')
+    rc.add_argument('--trim-roll', type=float, dest='trim_roll',
+                    default=safety.TRIM_DERIVE_ROLL,
+                    help='degres vers l est, contre la derive ouest')
+    rc.add_argument('--trim-pitch', type=float, dest='trim_pitch',
+                    default=safety.TRIM_DERIVE_PITCH,
+                    help='degres vers le sud, contre la derive nord')
     rc.add_argument('--nom', default='pocket',
                     help='nom de la calibration (data/calib/)')
     rc.add_argument('--calibrer', action='store_true',

@@ -31,6 +31,24 @@ LACET_MAX_PILOTE = 90.0
 
 # Constant tilt in degrees used to cancel a systematic drift. 1 degree is
 # 0.17 m/s2 of lateral acceleration, so a typo here would flip the drone.
+# Measured across every flight with motor data: the roll mixing term is
+# negative in all of them, so the east pair always pushes harder, the drone
+# leans west and it drifted west or north-west every single time. The pitch
+# term is near zero, which is why its trim is the smaller of the two. The
+# magnitude is a starting point, not a result: the two flights with a metre
+# behind them imply 1.8 and 7.7 degrees, so this gets adjusted by flying.
+TRIM_DERIVE_ROLL = 2.0      # degrees east, against the westward drift
+TRIM_DERIVE_PITCH = -1.0    # degrees south, against the northward drift
+
+# Measured across every flight that has motor data: the roll mixing term is
+# negative in all of them, so the east pair always pushes harder, the drone
+# leans west, and it drifted west or north-west every single time. The pitch
+# term sits near zero, which is why its trim is the smaller of the two. The
+# magnitude is a starting point, not a result: the two flights with a metre
+# behind them imply 1.8 and 7.7 degrees, so it gets adjusted by flying.
+TRIM_DERIVE_ROLL = 2.0      # degrees east, against the westward drift
+TRIM_DERIVE_PITCH = -1.0    # degrees south, against the northward drift
+
 TRIM_MAX = 10.0
 
 # Battery. Two thresholds, because the voltage means different things. In

@@ -90,7 +90,8 @@ def essai_radio_hauteur():
     analyse.resumer = lambda d: None
     lw.cmd_radio(argparse.Namespace(
         calibrer=False, nom='pocket', hauteur=0.15, poussee=45000, duree=1.6,
-        mode='hauteur', note='essai sans drone'))
+        mode='hauteur', note='essai sans drone', trim_roll=2.0,
+        trim_pitch=-1.0))
 
     zd = [e for e in envois if e[0] == 'zdistance']
     sp = [e for e in envois if e[0] == 'setpoint']
@@ -107,6 +108,13 @@ def essai_radio_hauteur():
         # -pitch, so north on the wire is a negative pitch in both.
         ('manche avant = tangage negatif sur le fil, donc le nord',
          bool(zd) and all(e[2] < 0 for e in zd)),
+        # Trim roll +2 east and pitch -1 south, against a drift measured west
+        # to north-west on every flight. Pitch is negated on the wire, so a
+        # southward trim arrives as +1.
+        ('trim roulis vers l est present sur le fil',
+         bool(zd) and all(e[1] > 2.0 - 1e-6 for e in zd)),
+        ('trim tangage vers le sud present sur le fil',
+         bool(zd) and all(e[2] < -12.0 + 1.0 + 1e-6 for e in zd)),
         ('pas de decollage declare avant que le manche monte',
          not any(e[0] == 'zdistance' for e in envois[:3])),
     ]
