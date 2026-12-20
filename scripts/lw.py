@@ -1327,10 +1327,16 @@ def cmd_vol(a):
         if etat['origine'] is not None:
             dx = enr.derive[0] - etat['origine'][0]
             dy = enr.derive[1] - etat['origine'][1]
-            print(f'Deplacement estime depuis le decollage : {dx*100:+.0f} cm'
-                  f' vers l USB-C, {dy*100:+.0f} cm vers la gauche'
-                  f'  ({math.hypot(dx, dy)*100:.0f} cm en tout)')
-            print('  -> mesure le vrai deplacement a la regle et compare.')
+            print(f'Estimation brute du firmware : {dx*100:+.0f} cm vers l'
+                  f' USB-C, {dy*100:+.0f} cm vers la gauche')
+            # Measured inverted on both axes, at rest and in flight. Printing
+            # only the raw number sent the operator looking for the drone on
+            # the wrong side of the mark twice.
+            print(f'Donc deplacement attendu, signe inverse applique :'
+                  f' {-dx*100:+.0f} cm vers l USB-C, {-dy*100:+.0f} cm vers la'
+                  f' gauche  ({math.hypot(dx, dy)*100:.0f} cm en tout)')
+            print('  -> mesure le vrai deplacement a la regle et compare'
+                  ' a cette seconde ligne.')
             if not etat['garde_armee']:
                 print(f'  (vol plus court que les'
                       f' {safety.CONVERGENCE_S:.0f} s de convergence du'
