@@ -790,8 +790,12 @@ def cmd_check(a):
     if not h:
         r.append(('FAIL', 'hauteur', 'zrange nul, module absent ?'))
     elif not safety.hauteur_valide(max(h)):
-        r.append(('FAIL', 'hauteur', f'{max(h):.0f} mm : hors de portee du'
-                  ' VL53L1X, ce n est pas une distance'))
+        # 65535 is the firmware storing the API's -1, "no valid target", in an
+        # unsigned field: the chip is answering on I2C and seeing nothing. So
+        # it points at the window or at what the sensor faces, not at wiring.
+        r.append(('FAIL', 'hauteur', f'{max(h):.0f} mm : le VL53L1X repond'
+                  ' mais ne voit aucune cible. Fenetre obstruee, module mal'
+                  ' assis, ou surface absorbante'))
     elif max(h) - min(h) <= 0:
         r.append(('FAIL', 'hauteur', f'fige a {h[0]:.0f} mm, ne suit pas le mouvement'))
     else:
