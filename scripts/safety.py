@@ -153,11 +153,17 @@ FLUX_MINI = 50            # total |dx|+|dy| expected over a hand-movement test
 # the estimator diverging, not the drone moving, and must not read as healthy.
 DERIVE_MAX_M = 2.0
 
-# How much more the estimate has to move when the drone is moved by hand than
-# when it sits still, for the check to call it responsive. Measured at rest
-# 2026-12-18, drone on a book: 3 to 4.5 cm of excursion over 20 s, against
-# 20 cm read for a 20 cm slide. A factor of three is well inside that.
-REPONSE_MINI = 3.0
+# What check asks of the estimate: that it answers, and that it is not running
+# away. Not that it is accurate - t1 measures that properly, on a support.
+#
+# The floor is absolute rather than a ratio against the rest phase: during
+# that phase the operator is already holding the drone, so the baseline read
+# 9 cm where a drone sitting on a book drifts 3 to 4.5 cm over 20 s.
+REPONSE_MINI_M = 0.05
+# And divergence is a rate, not a distance: eight seconds of waving a drone
+# about legitimately spans metres, while a filter with a blind sensor ran at
+# 4 m/s on the ground and one at rest drifts about 0.002 m/s.
+DERIVE_MAX_MS = 1.0
 
 # What a hover is allowed to wander before the flight is cut. The hazard is
 # the wall, not the sensor, and this is the only quantity that sees it coming.

@@ -13,6 +13,7 @@ import argparse
 import collections
 import json
 import logging
+import math
 import os
 import socket
 import sys
@@ -801,20 +802,19 @@ def cmd_check(a):
         r.append(('FAIL', 'estime', '--  (stateEstimate muet)'))
     else:
         au_repos = _course(repos['estime'])
-        en_mouvement = _course(est[len(repos['estime']):] or est)
-        # The real question is whether the estimate answers a real movement
-        # more than it wanders on its own. Measured 2026-12-18 at rest: 3 to
-        # 4.5 cm over 20 s. A hand movement has to stand out from that.
-        if en_mouvement > safety.DERIVE_MAX_M:
-            r.append(('FAIL', 'estime', f'{en_mouvement:.1f} m de course : la'
+        bouge = est[len(repos['estime']):] or est
+        en_mouvement = _course(bouge)
+        taux = en_mouvement / max(a.duree, 0.1)
+        if taux > safety.DERIVE_MAX_MS:
+            r.append(('FAIL', 'estime', f'{taux:.1f} m/s de course : la'
                       ' position diverge, elle ne suit pas le drone'))
-        elif en_mouvement < safety.REPONSE_MINI * max(au_repos, 0.01):
-            r.append(('FAIL', 'estime', f'{en_mouvement*100:.0f} cm pendant le'
-                      f' mouvement contre {au_repos*100:.0f} cm au repos :'
-                      ' elle ne repond pas'))
+        elif en_mouvement < safety.REPONSE_MINI_M:
+            r.append(('FAIL', 'estime', f'{en_mouvement*100:.0f} cm seulement'
+                      f' pendant le mouvement : elle ne repond pas'))
         else:
             r.append(('PASS', 'estime', f'{en_mouvement*100:.0f} cm pendant le'
-                      f' mouvement, {au_repos*100:.0f} cm au repos'))
+                      f' mouvement ({taux:.2f} m/s), {au_repos*100:.0f} cm'
+                      ' pendant le repos tenu a la main'))
 
     for etat, nom, detail in r:
         print(f'{etat:4}  {nom:9}: {detail}')
@@ -1146,6 +1146,18 @@ def cmd_vol(a):
             tri = sorted(periodes)
             print(f'Superviseur : periode mediane {tri[len(tri)//2]*1000:.0f} ms,'
                   f' pire {tri[-1]*1000:.0f} ms, {len(periodes)} tours')
+        # The one number a ground-truth comparison needs: mark where the drone
+        # started, measure where it landed, and read this. No camera and no
+        # grid, which is what the operator actually has.
+        if etat['decolle']:
+            dx = enr.derive[0] - etat['origine'][0]
+            dy = enr.derive[1] - etat['origine'][1]
+            print(f'Deplacement estime depuis le decollage : {dx*100:+.0f} cm'
+                  f' vers l USB-C, {dy*100:+.0f} cm vers la gauche'
+                  f'  ({math.hypot(dx, dy)*100:.0f} cm en tout)')
+            print('  -> mesure le vrai deplacement a la regle et compare.')
+        else:
+            print('Le drone n a pas quitte le sol : rien a comparer.')
         if enr is not None:
             enr.arreter()
 
