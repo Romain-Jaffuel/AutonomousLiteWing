@@ -16,6 +16,7 @@ q = quitter.
 import argparse
 import csv
 import json
+import math
 import os
 import sys
 import threading
@@ -492,108 +493,331 @@ class Telemetrie:
 BLANC, NOIR, ROUGE = (255, 255, 255), (0, 0, 0), (40, 40, 235)   # BGR
 
 
-def osd(img, vus, cible_id, obst, marques, ligne, tele=None):
-    """Readings burnt into the frame, analog FPV OSD style: white text with a
-    black outline, a small reticle, red only for alerts.
+# Roboto variable (Google Fonts, OFL): the width axis is what the
+# reference's typography needs, and it is versioned so both machines
+# have it. Without it the HUD falls back to Hershey and says so.
+POLICE = os.path.join(RACINE, 'data', 'polices', 'Roboto-variable.ttf')
+LARGEUR_HUD = 960           # the HUD is drawn at this width, whatever arrives
+CELLULES = 38               # the grid the reference's sizes refer to
+DEBUT = time.time()
 
-    Fixed grid, two rows at the top and two at the bottom, each block with a
-    width budget it is shrunk to fit, so nothing overlaps. Camera-seen
-    distances ahead (CAM DIST) are kept apart from the position module's
-    readings (MODULE): the camera measures no altitude. Detections and
-    markers come in 320-wide coordinates and are scaled.
+
+class Typo:
+    """Roboto through Pillow, each glyph rasterised once then blitted.
+
+    cv2.putText draws only the Hershey strokes, which look nothing like the
+    reference. Rendering strings with Pillow on every frame costs too much, so
+    a glyph is rasterised once per style and kept as an alpha tile; a line is
+    then a few array blends. Every cell has the same pitch, so columns line up
+    the way they do in the reference.
     """
+
+    def __init__(self, chemin, largeur):
+        self.chemin, self.cache = chemin, {}
+        self.cellule = largeur / CELLULES
+        self.dispo = os.path.exists(chemin)
+        if not self.dispo:
+            print(f'[AVERTISSEMENT] police absente ({chemin}), HUD en Hershey')
+
+    def _tuile(self, car, px, graisse, large, pas):
+        """Alpha tile and advance. Digits and the characters that appear
+        inside numbers get a fixed cell, so a value does not jitter sideways
+        as it changes; letters keep their natural advance, because giving a
+        full cell to every one of them spreads words out unreadably."""
+        cle = (car, px, graisse, large, round(pas, 1))
+        if cle not in self.cache:
+            from PIL import Image, ImageDraw, ImageFont
+            f = ImageFont.truetype(self.chemin, px)
+            try:
+                f.set_variation_by_axes([graisse, large])   # ordre : poids, largeur
+            except Exception:
+                pass
+            dim = ImageDraw.Draw(Image.new('L', (1, 1)))
+            # Every digit gets the width of a zero, so a changing value does
+            # not shuffle sideways. The grid cell itself is far wider than a
+            # glyph and spaced numbers out until a decimal point read as a
+            # middle dot, so the font's own advance is what is used.
+            avance = max(px * 0.22, dim.textlength(
+                '0' if car.isdigit() else car, font=f))
+            # Every glyph on the font's own baseline. Centring each one inside
+            # its tile put the ink of a period and a minus sign at mid-height,
+            # so 3.92 read as 3·92 and -8 as a superscript.
+            montee, descente = f.getmetrics()
+            w = max(1, int(round(avance)))
+            h = max(1, montee + descente)
+            im = Image.new('L', (w, h), 0)
+            ImageDraw.Draw(im).text((0, 0), car, font=f, fill=255)
+            self.cache[cle] = (np.asarray(im, dtype=np.float32) / 255.0, avance)
+        return self.cache[cle]
+
+    def _poser(self, img, a, x, y, couleur):
+        h, w = a.shape
+        x, y = int(round(x)), int(round(y))
+        x0, y0 = max(0, x), max(0, y)
+        x1, y1 = min(img.shape[1], x + w), min(img.shape[0], y + h)
+        if x1 <= x0 or y1 <= y0:
+            return
+        sa = a[y0 - y:y1 - y, x0 - x:x1 - x][..., None]
+        z = img[y0:y1, x0:x1]
+        z[:] = (z * (1 - sa) + np.array(couleur, np.float32) * sa).astype(np.uint8)
+
+    def mesure(self, texte, taille=1.0, graisse=500, large=87):
+        px = max(8, int(round(self.cellule * 1.35 * taille)))
+        pas = self.cellule * taille
+        if not self.dispo:
+            return len(texte) * pas * 0.6
+        return sum(pas * 0.45 if c == ' ' else
+                   self._tuile(c, px, graisse, large, pas)[1] for c in texte)
+
+    def hauteur(self, taille=1.0):
+        return self.cellule * 1.35 * taille
+
+    def ecrire(self, img, texte, x, y, taille=1.0, couleur=None, graisse=500,
+               large=87, ancre='g'):
+        """One line. x, y is its top-left corner; ancre 'd' puts x at the right
+        edge, 'c' centres on x. Returns the width drawn."""
+        couleur = BLANC if couleur is None else couleur
+        px = max(8, int(round(self.cellule * 1.35 * taille)))
+        pas = self.cellule * taille
+        large_totale = self.mesure(texte, taille, graisse, large)
+        if ancre == 'd':
+            x -= large_totale
+        elif ancre == 'c':
+            x -= large_totale / 2
+        if not self.dispo:
+            cv2.putText(img, texte, (int(x), int(y + px)), cv2.FONT_HERSHEY_SIMPLEX,
+                        px / 32.0, couleur, max(1, px // 16), cv2.LINE_AA)
+            return large_totale
+        ombre = max(1, round(px * 0.06))
+        for car in texte:
+            if car == ' ':
+                x += pas * 0.45
+                continue
+            a, avance = self._tuile(car, px, graisse, large, pas)
+            # Drop shadow down-right, not an outline: that is what the
+            # reference does, and an outline eats the thin strokes.
+            self._poser(img, a, x + ombre, y + ombre, (12, 12, 12))
+            self._poser(img, a, x, y, couleur)
+            x += avance
+        return large_totale
+
+
+TYPO = None
+
+
+def barres(img, x, y, h, n, total=4, couleur=None):
+    """Signal bars, the reference's way of showing a link at a glance."""
+    couleur = BLANC if couleur is None else couleur
+    l = max(2, int(h / 5))
+    for i in range(total):
+        ht = int(h * (i + 1) / total)
+        p1 = (int(x + i * l * 1.8), int(y + h - ht))
+        p2 = (int(x + i * l * 1.8 + l), int(y + h))
+        cv2.rectangle(img, p1, p2, (12, 12, 12), -1, cv2.LINE_AA)
+        if i < n:
+            cv2.rectangle(img, p1, p2, couleur, -1, cv2.LINE_AA)
+        else:
+            cv2.rectangle(img, p1, p2, couleur, 1, cv2.LINE_AA)
+    return x + total * l * 1.8
+
+
+def _lu(d, cle):
+    """A reading, or None when it is missing. Never the last known value: a
+    stale number on a HUD is worse than no number."""
+    x = (d or {}).get(cle)
+    return x if isinstance(x, (int, float)) else None
+
+
+def _txt(d, cle, fmt):
+    """A reading formatted, or `--`. Pairs with _lu for one-line fields."""
+    x = _lu(d, cle)
+    return fmt.format(x) if x is not None else '--'
+
+
+def osd(img, vus, cible_id, obst, marques, ligne, tele=None):
+    """The readings burnt into the frame, laid out like the reference.
+
+    The brief's positions are kept; the corners and borders, left empty by the
+    reference, carry the rest of what is measured. Only measured things are
+    here: current, mAh, pack voltage, transmit power, GPS altitude and
+    magnetic heading have no sensor on this drone and are deliberately absent.
+    A missing or stale value prints `--`, never the last one known.
+    """
+    global TYPO
     vue = img.copy()
+    if vue.shape[1] < LARGEUR_HUD:
+        # The typography needs the room; detection stays at 320x240.
+        h0 = int(round(vue.shape[0] * LARGEUR_HUD / vue.shape[1]))
+        vue = cv2.resize(vue, (LARGEUR_HUD, h0), interpolation=cv2.INTER_LINEAR)
     h, w = vue.shape[:2]
-    k, e = w / 320.0, w / 640.0
-    police = cv2.FONT_HERSHEY_SIMPLEX
-    m = 14 * e
+    if TYPO is None or abs(TYPO.cellule - w / CELLULES) > 0.5:
+        TYPO = Typo(POLICE, w)
+    t = TYPO
+    k = w / 320.0                       # detections arrive in 320-wide coords
+    cell = t.cellule
+    mx, my = 0.022 * w, 0.028 * h       # margin off the edges
+    lh = t.hauteur(0.8)
 
-    trait = max(1, round(1.6 * e))
-    contour = [(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1) if dx or dy]
-
-    def ecrire(morceaux, x, y, taille, largeur_max, droite=False):
-        """Coloured pieces on one line, shrunk to fit largeur_max.
-
-        OpenCV spaces glyphs by stroke thickness, so an outline drawn thicker
-        than the fill sat offset like a shadow: it is the same stroke, drawn
-        one pixel off in eight directions, under the fill.
-        """
-        taille *= e
-        texte = ''.join(t for t, _ in morceaux)
-        large = cv2.getTextSize(texte, police, taille, trait)[0][0]
-        if large > largeur_max:
-            taille *= largeur_max / large
-            large = largeur_max
-        if droite:
-            x -= large
-        for t, c in morceaux:
-            for dx, dy in contour:
-                cv2.putText(vue, t, (int(x) + dx, int(y) + dy), police, taille, NOIR, trait, cv2.LINE_AA)
-            cv2.putText(vue, t, (int(x), int(y)), police, taille, c, trait, cv2.LINE_AA)
-            x += cv2.getTextSize(t, police, taille, trait)[0][0]
-
-    def cadre(x1, y1, x2, y2, ep):
-        cv2.rectangle(vue, (x1, y1), (x2, y2), NOIR, ep + 2, cv2.LINE_AA)
-        cv2.rectangle(vue, (x1, y1), (x2, y2), BLANC, ep, cv2.LINE_AA)
-
-    # Labels go inside their box, kept clear of the top and bottom rows.
-    haut, bas = 72 * e, h - 62 * e
+    # --- detections and markers -------------------------------------------
     for q in vus:
         x1, y1, x2, y2 = (q['xyxy'] * k).astype(int)
         cible = q['personne'] and q['id'] == cible_id
-        cadre(x1, y1, x2, y2, 3 if cible else 1)
-        ecrire([(f"{'TGT' if cible else q['classe'].upper()} {q['m']:.1f}M", BLANC)],
-               max(x1 + 4, m), min(max(y1 + 18 * e, haut), bas), 0.45, max(x2 - x1 - 8, 60 * e))
+        cv2.rectangle(vue, (x1, y1), (x2, y2), NOIR, (3 if cible else 1) + 2, cv2.LINE_AA)
+        cv2.rectangle(vue, (x1, y1), (x2, y2), BLANC, 3 if cible else 1, cv2.LINE_AA)
+        t.ecrire(vue, f"{'TGT' if cible else q['classe'].upper()} {q['m']:.1f}M",
+                 x1 + 2, max(y1 - lh * 0.8, 0), 0.5)
     for c4, z in marques:
         pts = (c4 * k).astype(np.int32)
         cv2.polylines(vue, [pts], True, BLANC, 2, cv2.LINE_AA)
-        ecrire([(f'ARUCO {z:.2f}M', BLANC)], pts[:, 0].min(),
-               min(pts[:, 1].max() + 18 * e, bas), 0.45, w / 3)
+        t.ecrire(vue, f'ARUCO {z:.2f}M', pts[:, 0].min(), pts[:, 1].max(), 0.5)
 
-    cx, cy, r = w // 2, h // 2, int(14 * e)
-    for a, b in (((cx - r, cy), (cx - r // 3, cy)), ((cx + r // 3, cy), (cx + r, cy)),
-                 ((cx, cy - r), (cx, cy - r // 3)), ((cx, cy + r // 3), (cx, cy + r))):
-        cv2.line(vue, a, b, NOIR, 4, cv2.LINE_AA)
-        cv2.line(vue, a, b, BLANC, 2, cv2.LINE_AA)
-    # The obstacle alert has the top centre to itself, between the two
-    # corner blocks, where no detection label is allowed.
+    # === the reference's layout ===========================================
+    perte, rssi = _lu(ligne, 'pertes_pct'), _lu(ligne, 'rssi_dbm')
+    images = 100 - perte if perte is not None else None
+    # -50 dBm or better is four bars, -90 or worse none.
+    n = 0 if rssi is None else max(0, min(4, int((rssi + 90) / 10)))
+    barres(vue, 0.31 * w - cell * 4.2, 0.11 * h, lh * 0.85, n)
+    t.ecrire(vue, f'RSSI:{images:.0f}%' if images is not None else 'RSSI:--',
+             0.31 * w, 0.11 * h, 0.8)
+
+    lien = _lu(tele, 'lien_pct')
+    nl = 0 if lien is None else max(0, min(4, int(lien / 25 + 0.5)))
+    coul = BLANC if lien is not None and lien >= 50 else ROUGE
+    barres(vue, 0.31 * w - cell * 4.2, 0.16 * h, lh * 0.85, nl, couleur=coul)
+    t.ecrire(vue, f'LINK:{lien:.0f}%' if lien is not None else 'LINK:--',
+             0.31 * w, 0.16 * h, 0.8, coul)
+
+    temp = _lu(ligne, 'temp_c')
+    chaud = temp is not None and temp >= 75
+    t.ecrire(vue, f'{temp:.0f}C' if temp is not None else '--C',
+             0.32 * w, 0.21 * h, 0.9, ROUGE if chaud else BLANC)
+    x = t.ecrire(vue, f"{ligne.get('fps', '--')}", 0.52 * w, 0.21 * h, 0.9)
+    t.ecrire(vue, 'FPS', 0.52 * w + x + cell * 0.3, 0.21 * h + lh * 0.35, 0.55)
+
     if not obst['centre']['libre']:
-        large = cv2.getTextSize('OBSTACLE', police, 0.8 * e, trait)[0][0]
-        ecrire([('OBSTACLE', ROUGE)], cx - large / 2, 30 * e, 0.8, w / 3 - 2 * m)
+        t.ecrire(vue, 'OBSTACLE', 0.13 * w, 0.21 * h, 0.85, ROUGE,
+                 graisse=800, large=80)
 
-    def v(cle, fmt):
-        x = ligne.get(cle, '')
-        return fmt.format(x) if x not in ('', None) else '--'
+    vbat, niveau = _lu(tele, 'pm.vbat'), _lu(tele, 'pm.batteryLevel')
+    bas = vbat is not None and vbat < 3.4
+    t.ecrire(vue, f'{vbat:.2f}V' if vbat is not None else '--V',
+             0.70 * w, 0.11 * h, 0.95, ROUGE if bas else BLANC, graisse=700)
+    t.ecrire(vue, f'{niveau:.0f}%' if niveau is not None else '--%',
+             0.70 * w, 0.17 * h, 0.9, ROUGE if bas else BLANC)
 
-    moitie = w / 3 - m
-    # Top rows: state and commands left, camera health right.
-    ecrire([(ETATS.get(ligne['etat'], ligne['etat']), BLANC)], m, 30 * e, 0.8, moitie)
-    bat = f"  BAT {tele['pm.vbat']:.2f}V" if tele and 'pm.vbat' in tele else ''
-    ecrire([(f"VX {ligne['avance']:+.2f}  YAW {ligne['lacet']:+.0f}{bat}", BLANC)],
-           m, 54 * e, 0.5, moitie)
-    chaud = ligne.get('temp_c', '') not in ('', None) and ligne['temp_c'] >= 75
-    ecrire([(f"CAM {v('temp_c', '{:.0f}C')}  {v('rssi_dbm', '{}DBM')}", ROUGE if chaud else BLANC)],
-           w - m, 30 * e, 0.5, moitie, droite=True)
-    ecrire([(f"{ligne['fps']}FPS  {ligne['traitement_ms']:.0f}MS", BLANC)],
-           w - m, 54 * e, 0.5, moitie, droite=True)
-
-    # Second row from the bottom: the position module, across the width.
-    if tele is None:
-        ecrire([('MODULE  NO LINK (lw.py telemetrie)', ROUGE)], m, h - m - 26 * e, 0.5, w - 2 * m)
+    # Heading ruler. No compass on this drone, so the scale is degrees since
+    # power-on: labelling it N/E/S/W would claim a heading it does not know.
+    yaw = _lu(tele, 'stabilizer.yaw')
+    xr0, xr1, yr = 0.37 * w, 0.64 * w, 0.26 * h
+    cxr = (xr0 + xr1) / 2
+    for ep, c in ((3, NOIR), (1, BLANC)):
+        cv2.line(vue, (int(xr0), int(yr + cell)), (int(xr1), int(yr + cell)),
+                 c, ep, cv2.LINE_AA)
+    if yaw is None:
+        t.ecrire(vue, 'YAW --', cxr, yr - cell * 0.1, 0.6, ancre='c')
     else:
-        sq = tele.get('motion.squal', 0)
-        ecrire([(f"MODULE  ALT TOF {tele.get('range.zrange', 0) / 1000:.2f}M"
-                 f"  EST {tele.get('stateEstimate.z', 0):.2f}M  ", BLANC),
-                (f"SQ {sq:.0f}", ROUGE if sq == 0 else BLANC),
-                (f"  X {tele.get('stateEstimate.x', 0):+.1f}  Y {tele.get('stateEstimate.y', 0):+.1f}",
-                 BLANC)], m, h - m - 26 * e, 0.5, w - 2 * m)
-    # Bottom row: what the camera sees ahead, then target and latency.
-    morceaux = [('CAM DIST ', BLANC)]
-    for nom, lettre in zip(SECTEURS, 'LCR'):
-        morceaux.append((f" {lettre} {obst[nom]['m']:.1f}", BLANC if obst[nom]['libre'] else ROUGE))
-    ecrire(morceaux, m, h - m, 0.55, w * 0.58 - m)
-    ecrire([(f"TGT {v('cible_m', '{:.1f}M')}  LAT {ligne['age_ms']:.0f}MS", BLANC)],
-           w - m, h - m, 0.55, w * 0.38 - m, droite=True)
+        for d in range(-60, 61, 15):
+            xx = cxr + (d / 60.0) * (xr1 - xr0) / 2
+            haut = cell * (0.45 if d % 45 else 0.85)
+            for ep, c in ((3, NOIR), (1, BLANC)):
+                cv2.line(vue, (int(xx), int(yr + cell)),
+                         (int(xx), int(yr + cell - haut)), c, ep, cv2.LINE_AA)
+            if d % 45 == 0:
+                t.ecrire(vue, f'{yaw + d:+.0f}', xx, yr + cell * 1.15, 0.5, ancre='c')
+        for ep, c in ((4, NOIR), (2, BLANC)):
+            cv2.line(vue, (int(cxr), int(yr + cell * 1.1)),
+                     (int(cxr), int(yr + cell * 0.1)), c, ep, cv2.LINE_AA)
+
+    # Chronometer.
+    s = int(time.time() - DEBUT)
+    t.ecrire(vue, f'{s // 60:02d}:{s % 60:02d}', 0.81 * w, 0.38 * h, 0.9,
+             graisse=700)
+
+    # Artificial horizon and reticle, the only things in the middle.
+    roll, pitch = _lu(tele, 'stabilizer.roll'), _lu(tele, 'stabilizer.pitch')
+    cx, cy = w // 2, h // 2
+    if roll is not None and pitch is not None:
+        rad = math.radians(roll)
+        dy = pitch / 45.0 * h * 0.25
+        ux, uy = math.cos(rad), math.sin(rad)
+        trou, lng = cell * 1.4, cell * 5.0
+        for sens in (-1, 1):
+            a = (int(cx + sens * trou * ux), int(cy + dy + sens * trou * uy))
+            b = (int(cx + sens * lng * ux), int(cy + dy + sens * lng * uy))
+            for ep, c in ((5, NOIR), (2, BLANC)):
+                cv2.line(vue, a, b, c, ep, cv2.LINE_AA)
+    r = int(cell * 0.55)
+    for a, b in (((cx - r, cy), (cx + r, cy)), ((cx, cy - r), (cx, cy + r))):
+        for ep, c in ((5, NOIR), (2, BLANC)):
+            cv2.line(vue, a, b, c, ep, cv2.LINE_AA)
+
+    mode = ETATS.get(ligne.get('etat', ''), ligne.get('etat', '--'))
+    x = t.ecrire(vue, mode, 0.28 * w, 0.70 * h, 0.9, graisse=700)
+    sq = _lu(tele, 'motion.squal')
+    t.ecrire(vue, 'POS', 0.28 * w + x + cell * 0.6, 0.70 * h, 0.9,
+             BLANC if sq is not None and sq > 30 else ROUGE)
+
+    vx, vy = _lu(tele, 'stateEstimate.vx'), _lu(tele, 'stateEstimate.vy')
+    vit = math.hypot(vx, vy) if vx is not None and vy is not None else None
+    x = t.ecrire(vue, f'{vit:.1f}' if vit is not None else '--',
+                 0.55 * w, 0.70 * h, 0.95, graisse=700)
+    t.ecrire(vue, 'M/S', 0.55 * w + x + cell * 0.3, 0.70 * h + lh * 0.35, 0.55)
+
+    zr = _lu(tele, 'range.zrange')
+    x = t.ecrire(vue, f'{zr / 1000:.2f}' if zr is not None else '--',
+                 0.74 * w, 0.67 * h, 0.95, graisse=700)
+    t.ecrire(vue, 'M', 0.74 * w + x + cell * 0.3, 0.67 * h + lh * 0.35, 0.55)
+
+    mot = [_lu(tele, f'motor.m{i}') for i in (1, 2, 3, 4)]
+    pct = (sum(mot) / 4 / 65535 * 100) if all(m is not None for m in mot) else None
+    x = t.ecrire(vue, f'{pct:.0f}%' if pct is not None else '--%',
+                 0.74 * w, 0.79 * h, 0.95, graisse=700)
+    t.ecrire(vue, 'MOTORS', 0.74 * w + x + cell * 0.3, 0.79 * h + lh * 0.35, 0.55)
+
+    # === the corners and borders the reference leaves empty ===============
+    # Top left: the vision side's own cost, which nothing else shows.
+    t.ecrire(vue, f"CPU {_txt(ligne, 'cpu_pct', '{:.0f}%')}", mx, my, 0.7)
+    t.ecrire(vue, f"PROC {_txt(ligne, 'traitement_ms', '{:.0f}MS')}",
+             mx, my + lh * 1.2, 0.7)
+    t.ecrire(vue, f"LAT {_txt(ligne, 'age_ms', '{:.0f}MS')}",
+             mx, my + lh * 2.4, 0.7)
+
+    # Top right: attitude in figures, which the horizon only shows roughly.
+    t.ecrire(vue, f"ROLL {_txt(tele, 'stabilizer.roll', '{:+.0f}')}",
+             w - mx, my, 0.7, ancre='d')
+    t.ecrire(vue, f"PITCH {_txt(tele, 'stabilizer.pitch', '{:+.0f}')}",
+             w - mx, my + lh * 1.2, 0.7, ancre='d')
+
+    # Left border, lower: where the filter thinks it is, and the raw flow it
+    # is fed - the two numbers this whole project turns on.
+    yb = h - my - lh
+    t.ecrire(vue, f"X {_txt(tele, 'stateEstimate.x', '{:+.2f}')}"
+                  f"  Y {_txt(tele, 'stateEstimate.y', '{:+.2f}')}",
+             mx, yb - lh * 2.4, 0.7)
+    t.ecrire(vue, f"FLOW {_txt(tele, 'motion.deltaX', '{:+.0f}')}"
+                  f" {_txt(tele, 'motion.deltaY', '{:+.0f}')}"
+                  f"  SQ {_txt(tele, 'motion.squal', '{:.0f}')}",
+             mx, yb - lh * 1.2, 0.7)
+
+    # Right border, lower: estimated height against the rangefinder, so a
+    # filter drifting away from the sensor is visible at a glance.
+    ze = _lu(tele, 'stateEstimate.z')
+    t.ecrire(vue, f"EST Z {ze:.2f}M" if ze is not None else 'EST Z --',
+             w - mx, yb - lh * 2.4, 0.7,
+             ROUGE if ze is not None and zr is not None
+             and abs(ze - zr / 1000) > 0.05 else BLANC, ancre='d')
+    t.ecrire(vue, f"TGT {_txt(ligne, 'cible_m', '{:.1f}M')}",
+             w - mx, yb - lh * 1.2, 0.7, ancre='d')
+
+    # Bottom border, centred: what the camera sees ahead.
+    morceaux = [(f"{l} {obst[n]['m']:.1f}", obst[n]['libre'])
+                for n, l in zip(SECTEURS, 'LCR')]
+    total = sum(t.mesure(m, 0.8) for m, _ in morceaux) + cell * 4
+    x = cx - total / 2
+    t.ecrire(vue, 'CAM DIST', mx, yb, 0.7)
+    for texte, libre in morceaux:
+        x += t.ecrire(vue, texte, x, yb, 0.8, BLANC if libre else ROUGE)
+        x += cell * 2
     return vue
 
 

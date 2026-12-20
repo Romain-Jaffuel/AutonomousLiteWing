@@ -10,8 +10,11 @@ Only one process may talk to the drone: the UDP driver binds a fixed local
 port and the address is hard-coded in the fork. `voir` never connects.
 """
 import argparse
+import collections
+import json
 import logging
 import os
+import socket
 import sys
 import threading
 import time
@@ -144,8 +147,13 @@ BLOCS = {
     # motion is underestimated by that ratio - the suspect for 0.15 m of
     # estimate against 1.5 m of travel on 2026-12-06. Logging both side by
     # side is what settles it.
+    # yaw and batteryLevel are here for the HUD, not for the analysis: with
+    # them the flight blocks carry everything vision.py needs, so vol can feed
+    # the same JSON as telemetrie without opening a second set of blocks. 25
+    # bytes of the 26 a CRTP packet holds.
     'etat': (100, ['pm.vbat', 'stabilizer.roll', 'stabilizer.pitch',
-                   'range.zrange', 'stateEstimate.z']),
+                   'range.zrange', 'stateEstimate.z', 'stabilizer.yaw',
+                   'pm.batteryLevel']),
     # 20 ms, not 100: the firmware reads the sensor near 100 Hz, so a 10 Hz log
     # samples about one frame in ten and integrating it undercounts the travel
     # by the same factor. vx and vy are what the filter believes the drone is
@@ -180,9 +188,12 @@ class Enregistreur:
     until the end, so an abnormal exit lost the whole run.
     """
 
-    def __init__(self, cf, commande, mode, blocs=None):
+    def __init__(self, cf, commande, mode, blocs=None, emetteur=None):
         self.cf, self.commande, self.mode = cf, commande, mode
         self.blocs = BLOCS if blocs is None else blocs
+        # Optional relay to vision.py. The flight blocks already carry what the
+        # HUD needs, so a flight costs the link nothing extra to feed it.
+        self.emetteur = emetteur
         self.ouverts = []
         self.origine_ms = None
         self.dossier = None
@@ -225,6 +236,8 @@ class Enregistreur:
             self.assiette = (data['stabilizer.roll'], data['stabilizer.pitch'])
         if 'stabilizer.thrust' in data:
             self.poussee = data['stabilizer.thrust']
+        if self.emetteur is not None:
+            self.emetteur.maj(data)
 
     def demarrer(self):
         from cflib.crazyflie.log import LogConfig
@@ -991,7 +1004,13 @@ def cmd_vol(a):
             return 1
         safety.appliquer_reglages(cf)
         if cf is not None and hasattr(cf, 'log'):
-            enr = Enregistreur(cf, lambda: etat['cible_mm'], 'vol')
+            # The HUD had no telemetry at all in flight: only telemetrie fed
+            # it, and only one process may hold the link. The flight blocks
+            # carry everything it needs, so they relay the same JSON.
+            enr = Enregistreur(cf, lambda: etat['cible_mm'], 'vol',
+                               emetteur=Emetteur(
+                                   PORT_TELEMETRIE,
+                                   sum(1000 // p for p, _ in BLOCS.values())))
             enr.demarrer()
         else:
             print('[AVERTISSEMENT] connexion interne introuvable :'
@@ -1492,9 +1511,50 @@ def cmd_cam(a):
 
 # --- telemetrie -------------------------------------------------------------
 PORT_TELEMETRIE = 5601
-TELEMETRIE = {'module': (50, ['range.zrange', 'motion.squal', 'motion.deltaX',
-                              'motion.deltaY', 'pm.vbat']),
-              'position': (50, ['stateEstimate.x', 'stateEstimate.y', 'stateEstimate.z'])}
+# Four blocks because one CRTP packet carries about 26 bytes and motor.m1..m4
+# are UINT32, 16 on their own. Everything the HUD can honestly show is here;
+# current, mAh and pack voltage are not measured on this board at all.
+TELEMETRIE = {
+    'module': (50, ['range.zrange', 'motion.squal', 'motion.deltaX',
+                    'motion.deltaY', 'pm.vbat', 'pm.batteryLevel']),
+    'position': (50, ['stateEstimate.x', 'stateEstimate.y', 'stateEstimate.z',
+                      'stateEstimate.vx', 'stateEstimate.vy']),
+    'assiette': (50, ['stabilizer.roll', 'stabilizer.pitch', 'stabilizer.yaw']),
+    'moteurs': (50, ['motor.m1', 'motor.m2', 'motor.m3', 'motor.m4']),
+}
+
+
+class Emetteur:
+    """Sends the drone's readings to vision.py as JSON over local UDP.
+
+    vision.py runs in its own environment, without cflib, and only one process
+    may hold the drone's link. Both telemetrie and vol feed this, so the HUD
+    sees the same data in flight as on the bench - in flight it had none.
+    """
+
+    def __init__(self, port=PORT_TELEMETRIE, attendus_par_s=0):
+        self.envoi = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.dest = ('127.0.0.1', port)
+        self.etat = {}
+        # Packets per second the blocks should deliver, so the HUD can show
+        # how much of the stream is actually arriving instead of guessing.
+        self.attendus = attendus_par_s
+        self.recus = collections.deque()
+
+    def maj(self, data):
+        self.etat.update(data)
+        t = time.time()
+        self.recus.append(t)
+        while self.recus and t - self.recus[0] > 1.0:
+            self.recus.popleft()
+        self.etat['t'] = t
+        if self.attendus:
+            self.etat['lien_pct'] = min(
+                100, round(100.0 * len(self.recus) / self.attendus))
+        try:
+            self.envoi.sendto(json.dumps(self.etat).encode(), self.dest)
+        except OSError:
+            pass
 
 
 def cmd_telemetrie(a):
@@ -1504,17 +1564,14 @@ def cmd_telemetrie(a):
     process may hold the drone's link: this one holds it, logs, and sends
     each update as JSON over local UDP. No motor command is ever sent.
     """
-    import json
-    import socket
     from cflib.crazyflie.log import LogConfig
 
-    envoi, dest = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), ('127.0.0.1', a.port)
-    etat, blocs = {}, []
+    attendus = sum(1000 // p for p, _ in TELEMETRIE.values())
+    em = Emetteur(a.port, attendus)
+    etat, blocs = em.etat, []
 
     def recu(ts, data, lc):
-        etat.update(data)
-        etat['t'] = time.time()
-        envoi.sendto(json.dumps(etat).encode(), dest)
+        em.maj(data)
 
     cf = connecter(attente_toc=3.0)
     try:
@@ -1526,14 +1583,16 @@ def cmd_telemetrie(a):
             cf.log.add_config(b)
             b.start()
             blocs.append(b)
-        print(f'telemetrie -> {dest[0]}:{dest[1]}, Ctrl+C pour arreter')
+        print(f'telemetrie -> {em.dest[0]}:{em.dest[1]},'
+              f' {attendus} paquets/s attendus, Ctrl+C pour arreter')
         fin = time.time() + a.duree if a.duree else float('inf')
         while time.time() < fin:
             time.sleep(2)
             if etat:
                 print(f"  hauteur {etat.get('range.zrange', 0):.0f} mm, squal"
                       f" {etat.get('motion.squal', 0):.0f}, batterie"
-                      f" {etat.get('pm.vbat', 0):.2f} V", flush=True)
+                      f" {etat.get('pm.vbat', 0):.2f} V, lien"
+                      f" {etat.get('lien_pct', 0)} %", flush=True)
     except KeyboardInterrupt:
         pass
     finally:
