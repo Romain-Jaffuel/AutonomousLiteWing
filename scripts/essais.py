@@ -89,7 +89,7 @@ def essai_radio_hauteur():
     import analyse
     analyse.resumer = lambda d: None
     lw.cmd_radio(argparse.Namespace(
-        calibrer=False, nom='pocket', hauteur=0.15, poussee=45000, duree=1.6,
+        calibrer=False, nom='pocket', hauteur=0.40, poussee=45000, duree=1.6,
         mode='hauteur', note='essai sans drone', trim_roll=2.0,
         trim_pitch=-1.0))
 
@@ -102,12 +102,17 @@ def essai_radio_hauteur():
          all(e[4] > 0 for e in zd)),
         ('gaz en haut : une consigne de hauteur part',
          len(zd) > 0),
-        # Stick at 60 % maps onto 8 cm .. 15 cm, not 0 .. 15 cm: full
-        # throttle used to be the only way to hold 15 cm.
-        ('hauteur demandee entre le plancher de vol et --hauteur',
-         all(0.08 - 1e-6 <= e[4] <= 0.15 + 1e-6 for e in zd)),
-        ('manche a 60 % ne demande pas le maximum',
-         all(e[4] < 0.15 - 0.005 for e in zd)),
+        # Standing on two books the sensor reads 150 mm, so the held height
+        # runs from 150+80 mm to 150+150 mm.
+        ('hauteur tenue comptee au-dessus du sol ou il est pose',
+         all(0.15 + 0.08 - 1e-6 <= e[4] <= 0.15 + 0.40 + 1e-6 for e in zd)),
+        # Stick at 60 % is just above centre, so the held height must rise
+        # slowly rather than jump to a value the stick position dictates.
+        ('manche au-dessus du centre : la hauteur monte',
+         len(zd) > 2 and zd[-1][4] > zd[0][4]),
+        ('la montee est progressive, pas un saut',
+         all(abs(zd[i+1][4] - zd[i][4]) <= 0.10 * 0.05 + 1e-9
+             for i in range(len(zd) - 1))),
         # send_zdistance_setpoint packs pitch as is and send_setpoint packs
         # -pitch, so north on the wire is a negative pitch in both.
         ('manche avant = tangage negatif sur le fil, donc le nord',

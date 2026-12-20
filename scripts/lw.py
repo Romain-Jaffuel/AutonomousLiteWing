@@ -1382,6 +1382,8 @@ BLOCS_T1 = {
 MOTION_VALIDE = 0xB0        # flowdeck_v1v2.c: anything else is never enqueued
 
 MANCHE_MINI = 0.05          # below this the throttle stick means motors off
+MANCHE_MORT = 0.12          # stick fraction around centre that holds the height
+VITESSE_Z = 0.10            # m/s of climb at full stick, in height mode
 
 # Tolerances for the gesture test. Proposed, not measured: a 0.50 m move
 # should read between 0.35 and 0.65 m, repetitions agree within 0.10 m, the
@@ -1874,7 +1876,8 @@ def cmd_radio(a):
     pygame, j = ouvrir_radio()
     if j is None:
         return 1
-    cible = (f'hauteur jusqu a {a.hauteur:.2f} m' if a.mode == 'hauteur'
+    cible = (f'plafond {a.hauteur:.2f} m au-dessus du sol'
+             if a.mode == 'hauteur'
              else f'poussee jusqu a {a.poussee}')
     print(f'Manche de montee = {cible}, penches ='
           f' {safety.ANGLE_MAX_PILOTE:.0f} deg, lacet ='
@@ -1992,6 +1995,8 @@ def cmd_radio(a):
           ' Ctrl+C coupe.', flush=True)
 
     motif, decolle, origine, t_bas = None, False, [None], None
+    cible_z = None                     # height held, moved by the stick
+    sol = zr / 1000.0                  # what the sensor reads while standing
     repos_mm = zr                      # height while standing, before takeoff
     safety.mode_direct_tty()
     debut = time.time()
@@ -2017,11 +2022,8 @@ def cmd_radio(a):
                        * safety.ANGLE_MAX_PILOTE + a.trim_pitch)
             lacet = manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE
             monte = manche(carte, axes, 'monter')
-            cmd['v'] = int(monte * a.poussee) if a.mode == 'poussee' else (
-                0 if monte < MANCHE_MINI else int(1000 * (
-                    safety.HAUTEUR_VOL_M + (monte - MANCHE_MINI)
-                    / (1.0 - MANCHE_MINI) * (a.hauteur
-                                             - safety.HAUTEUR_VOL_M))))
+            cmd['v'] = (int(monte * a.poussee) if a.mode == 'poussee'
+                        else int(1000 * (cible_z or 0)))
             if a.mode == 'hauteur':
                 # A zdistance of 0 does not mean "stay down": the firmware's
                 # altitude loop answered it by spinning all four motors to
@@ -2034,18 +2036,27 @@ def cmd_radio(a):
                 # opposite directions in the two modes.
                 if monte < MANCHE_MINI:
                     cf.commander.send_setpoint(0, 0, 0, 0)
+                    cible_z = None
                 else:
-                    # The stick spans the heights the drone can actually hold,
-                    # not zero to the ceiling. Mapped from zero it took full
-                    # throttle just to stay at 15 cm, with no room left to
-                    # climb and none to descend gently; and everything under a
-                    # third of the stick commanded a height below the flow
-                    # sensor's focus, where nothing works anyway.
-                    part = (monte - MANCHE_MINI) / (1.0 - MANCHE_MINI)
-                    z = safety.HAUTEUR_VOL_M + part * (a.hauteur
-                                                       - safety.HAUTEUR_VOL_M)
+                    # Altitude hold as every flight controller does it: the
+                    # stick commands a rate, not a height. Centred it holds,
+                    # pushed it climbs, pulled it descends. Mapping the stick
+                    # straight onto a height meant holding it exactly where
+                    # the drone had to be, with no hand left for anything.
+                    # Measured from where it stands, not from the floor:
+                    # across two books the rangefinder already reads 150 mm,
+                    # so an absolute target started at the ceiling and the
+                    # drone could never leave the ground.
+                    if cible_z is None:
+                        cible_z = sol + safety.HAUTEUR_VOL_M
+                    v = (monte - 0.5) * 2.0
+                    if abs(v) < MANCHE_MORT:
+                        v = 0.0
+                    cible_z = min(max(cible_z + v * VITESSE_Z * 0.05,
+                                      sol + safety.HAUTEUR_VOL_M),
+                                  sol + a.hauteur)
                     cf.commander.send_zdistance_setpoint(roulis, -tangage,
-                                                         lacet, z)
+                                                         lacet, cible_z)
             else:
                 # Thrust straight from the stick: no sensor is involved, so
                 # this flies with the module dead, and the altitude is
@@ -2107,7 +2118,7 @@ def cmd_radio(a):
             elif vbat and vbat < safety.VBAT_PLANCHER:
                 motif = f'batterie {vbat:.2f} V sous le plancher'
             elif (a.mode == 'hauteur'
-                    and h > a.hauteur + safety.MARGE_HAUTEUR_M):
+                    and h > sol + a.hauteur + safety.MARGE_HAUTEUR_M):
                 motif = f'hauteur {h:.2f} m au-dessus de la consigne'
             elif time.time() - debut > a.duree:
                 motif = 'duree atteinte'
@@ -2586,8 +2597,10 @@ def main():
                    help='poussee : le manche commande la poussee (defaut).'
                         ' hauteur : le firmware tient une altitude au'
                         ' telemetre, et decide donc de la poussee lui-meme')
-    rc.add_argument('--hauteur', type=float, default=0.25,
-                   help='hauteur a manche a fond, mode hauteur (defaut 0.25 m)')
+    rc.add_argument('--hauteur', type=float,
+                    default=safety.HAUTEUR_MAX_M,
+                    help='plafond au-dessus du sol, mode hauteur (defaut'
+                         f' {safety.HAUTEUR_MAX_M} m, le plafond de securite)')
     rc.add_argument('--poussee', type=int, default=45000,
                    help='poussee a manche a fond, mode poussee (defaut 45000)')
     rc.add_argument('--duree', type=float, default=10.0,
