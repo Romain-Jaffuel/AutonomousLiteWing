@@ -59,6 +59,17 @@ TIMEOUT_CONNEXION = 10.0
 
 TOUCHES_COUPURE = (b'x', b'X', b'\x1b')
 
+# Where each motor sits, found by spinning them one at a time with the USB-C
+# port taken as north, clockwise from north-east. T1 on 2026-12-18 confirmed
+# that the estimator's +X points that same way. The unit vectors turn a motor
+# spread into a direction - first component east, second north - because the
+# harder a motor works, the more weight sits on its corner, so a counterweight
+# goes opposite. Defined here only: analyse.py and lw.py both read it, and the
+# map had been written out four times.
+_D = 0.7071
+MOTEURS = {'m1': ('NE', (_D, _D)), 'm2': ('SE', (_D, -_D)),
+           'm3': ('SO', (-_D, -_D)), 'm4': ('NO', (-_D, _D))}
+
 # Flight settings sent at every connection. The firmware now on the drone
 # (Dec 2025, the only one that starts both module sensors) boots with the
 # estimator at 1, where the flow sensor is unused, and a hover thrust of
@@ -141,6 +152,12 @@ FLUX_MINI = 50            # total |dx|+|dy| expected over a hand-movement test
 # A drone held in the hand cannot travel tens of metres. Anything past this is
 # the estimator diverging, not the drone moving, and must not read as healthy.
 DERIVE_MAX_M = 2.0
+
+# How much more the estimate has to move when the drone is moved by hand than
+# when it sits still, for the check to call it responsive. Measured at rest
+# 2026-12-18, drone on a book: 3 to 4.5 cm of excursion over 20 s, against
+# 20 cm read for a 20 cm slide. A factor of three is well inside that.
+REPONSE_MINI = 3.0
 
 # What a hover is allowed to wander before the flight is cut. The hazard is
 # the wall, not the sensor, and this is the only quantity that sees it coming.

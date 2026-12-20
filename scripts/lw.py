@@ -775,18 +775,33 @@ def cmd_check(a):
                   f' plafond 8191 ; bruit du flux ~'
                   f'{0.0007984 * med_sh + 0.4335:.1f})'))
 
+    # x and y only. This used to take the maximum over every key of the block,
+    # z included, so what it called an amplitude was the drone's height: a
+    # lifted drone always read ~0.2 m and the line passed on nothing.
+    def _course(lot):
+        if not lot:
+            return 0.0
+        return max(max(e[c] for e in lot) - min(e[c] for e in lot)
+                   for c in ('stateEstimate.x', 'stateEstimate.y'))
+
     if not est:
-        r.append(('FAIL', 'estime', 'stateEstimate muet'))
+        r.append(('FAIL', 'estime', '--  (stateEstimate muet)'))
     else:
-        bouge_est = est[len(repos['estime']):] or est
-        amp = max(max(abs(e[k]) for k in e) for e in bouge_est)
-        if amp <= 0:
-            r.append(('FAIL', 'estime', 'reste a zero'))
-        elif amp > safety.DERIVE_MAX_M:
-            r.append(('FAIL', 'estime', f'amplitude {amp:.1f} m : la position'
-                      ' diverge, elle ne suit pas le drone'))
+        au_repos = _course(repos['estime'])
+        en_mouvement = _course(est[len(repos['estime']):] or est)
+        # The real question is whether the estimate answers a real movement
+        # more than it wanders on its own. Measured 2026-12-18 at rest: 3 to
+        # 4.5 cm over 20 s. A hand movement has to stand out from that.
+        if en_mouvement > safety.DERIVE_MAX_M:
+            r.append(('FAIL', 'estime', f'{en_mouvement:.1f} m de course : la'
+                      ' position diverge, elle ne suit pas le drone'))
+        elif en_mouvement < safety.REPONSE_MINI * max(au_repos, 0.01):
+            r.append(('FAIL', 'estime', f'{en_mouvement*100:.0f} cm pendant le'
+                      f' mouvement contre {au_repos*100:.0f} cm au repos :'
+                      ' elle ne repond pas'))
         else:
-            r.append(('PASS', 'estime', f'repond, amplitude {amp:.2f} m'))
+            r.append(('PASS', 'estime', f'{en_mouvement*100:.0f} cm pendant le'
+                      f' mouvement, {au_repos*100:.0f} cm au repos'))
 
     for etat, nom, detail in r:
         print(f'{etat:4}  {nom:9}: {detail}')
@@ -1176,9 +1191,14 @@ def cmd_t1(a):
     on that flag, so the chain under test is the real one, but this is not a
     flight.
     """
-    print('Aucun moteur ne tourne.')
-    print(f'Pose le drone sur un support rigide, 10-15 cm au-dessus d une'
-          f' surface texturee, et marque {a.distance*100:.0f} cm au sol.')
+    print('Aucun moteur ne tourne.\n')
+    print('Montage, sans rien de special :')
+    print('  1. une surface texturee et mate sur la table (planche, journal)')
+    print('  2. le drone pose sur un livre d environ 10 cm, le livre sur la'
+          ' surface')
+    print('  3. ta regle a cote, pour mesurer le glissement du livre')
+    print('Tu glisses le LIVRE, pas le drone : la hauteur reste constante et'
+          ' le drone ne bouge pas dessus.\n')
 
     cf = connecter(attente_toc=3.0)
     stop = threading.Event()
@@ -1214,23 +1234,27 @@ def cmd_t1(a):
         print(f'    derive au repos : {repos[0]:.3f} m en x,'
               f' {repos[1]:.3f} m en y')
 
-        consignes = [f'{a.distance*100:.0f} cm vers le port USB-C',
-                     'retour au point de depart',
-                     f'{a.distance*100:.0f} cm vers la gauche',
-                     'retour au point de depart']
-        total = a.repetitions * len(consignes)
-        n = 0
-        for rep in range(a.repetitions):
-            for consigne in consignes:
-                n += 1
-                _attendre_touche(f'\n>>> [{n}/{total}] {consigne}'
-                                 f'\n    Appuie quand le drone est en place et'
-                                 ' immobile.')
-                xa, ya = enr.derive
-                _attendre_touche('    Fais le geste, puis appuie a nouveau.')
-                xb, yb = enr.derive
-                gestes.append((rep + 1, consigne, xb - xa, yb - ya))
-                print(f'    dx {xb - xa:+.3f} m   dy {yb - ya:+.3f} m')
+        directions = ({'usb': ['vers le port USB-C'],
+                       'gauche': ['vers la gauche']}
+                      .get(a.axe, ['vers le port USB-C', 'vers la gauche']))
+        consignes = []
+        for direction in directions:
+            for _ in range(a.repetitions):
+                consignes.append(f'{a.distance*100:.0f} cm {direction}')
+                if a.retours:
+                    consignes.append('retour au point de depart')
+        for n, consigne in enumerate(consignes, 1):
+            rep = (n - 1) // (2 if a.retours else 1) % a.repetitions + 1
+            _attendre_touche(f'\n>>> [{n}/{len(consignes)}] Glisse le livre'
+                             f' {consigne}'
+                             '\n    1. place-le au depart, immobile  ->'
+                             ' appuie sur une touche')
+            xa, ya = enr.derive
+            _attendre_touche('    2. glisse-le, lache, immobile     ->'
+                             ' appuie a nouveau')
+            xb, yb = enr.derive
+            gestes.append((rep, consigne, xb - xa, yb - ya))
+            print(f'    dx {xb - xa:+.3f} m   dy {yb - ya:+.3f} m')
     except KeyboardInterrupt:
         print('\n[STOP] Ctrl+C')
     finally:
@@ -1310,7 +1334,6 @@ def cmd_t1(a):
 
 
 # --- helices ----------------------------------------------------------------
-MOTEURS_POSITION = {1: 'NE', 2: 'SE', 3: 'SO', 4: 'NO'}
 
 
 def cmd_helices(a):
@@ -1384,9 +1407,10 @@ def cmd_helices(a):
     echecs = []
     for i in (1, 2, 3, 4):
         ok = bool(masque & (1 << (i - 1)))
+        nom = f'm{i}(' + safety.MOTEURS[f'm{i}'][0] + ')'
         if not ok:
-            echecs.append(f'm{i}({MOTEURS_POSITION[i]})')
-        print(f"{'PASS' if ok else 'FAIL'}  m{i}({MOTEURS_POSITION[i]}) :"
+            echecs.append(nom)
+        print(f"{'PASS' if ok else 'FAIL'}  {nom} :"
               f" vibration X {vx[i-1]:8.1f}  Y {vy[i-1]:8.1f}"
               f"{'' if ok else '   <- trop'}")
     # High variance is the fault, not low: this is a propeller balance test,
@@ -1396,9 +1420,10 @@ def cmd_helices(a):
     moy = [(x + y) / 2 for x, y in zip(vx, vy)]
     if max(moy) > 0:
         pire = max(range(4), key=lambda i: moy[i])
+        nom = f'm{pire+1}(' + safety.MOTEURS[f'm{pire+1}'][0] + ')'
         print('')
-        print(f'le plus desequilibre : m{pire+1}({MOTEURS_POSITION[pire+1]})'
-              f' a {moy[pire]:.1f} contre {min(moy):.1f} pour le plus sain')
+        print(f'le plus desequilibre : {nom} a {moy[pire]:.1f} contre'
+              f' {min(moy):.1f} pour le plus sain')
     if echecs:
         print(f"FAIL - {', '.join(echecs)} : vibration excessive."
               ' Helice voilee, fendue, mal emmanchee, ou un cheveu enroule'
@@ -1604,12 +1629,17 @@ def main():
 
     u = sous.add_parser('t1', help='chaine flux -> position a la main,'
                                    ' sans moteur')
-    u.add_argument('--distance', type=float, default=0.50,
-                   help='metres par geste (defaut 0.50)')
+    u.add_argument('--distance', type=float, default=0.20,
+                   help='metres par geste (defaut 0.20, une regle suffit)')
     u.add_argument('--repetitions', type=int, default=3,
                    help='repetitions par axe (defaut 3)')
-    u.add_argument('--repos', type=float, default=30.0,
-                   help='secondes de mesure a l arret (defaut 30)')
+    u.add_argument('--axe', choices=('usb', 'gauche', 'les-deux'),
+                   default='usb',
+                   help='direction testee (defaut usb : 3 gestes, 6 frappes)')
+    u.add_argument('--retours', action='store_true',
+                   help='ajouter un retour apres chaque geste (double le test)')
+    u.add_argument('--repos', type=float, default=20.0,
+                   help='secondes de mesure a l arret (defaut 20)')
     u.add_argument('--note', default='', help='champ libre repris dans run.txt')
     u.set_defaults(fn=cmd_t1)
 

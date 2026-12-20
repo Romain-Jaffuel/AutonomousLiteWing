@@ -4,6 +4,7 @@ Never connects to the drone. Only one process may hold the UDP link, so the
 analysis side reads files.
 """
 import json
+import math
 import os
 import sys
 
@@ -191,7 +192,7 @@ def resumer(dossier):
 
     if 'ecart_median' in s:
         m = s['moteurs_au_pic']
-        print('  au pic  ' + '  '.join(f'{k}({POSITIONS[k]})={m[k]}' for k in m))
+        print('  au pic  ' + '  '.join(f'{k}({safety.MOTEURS[k][0]})={m[k]}' for k in m))
         print(f"  ecart median {s['ecart_median']}"
               f" (mini {s['ecart_mini']}, maxi {s['ecart_maxi']},"
               f" transitoire {s['ecart_transitoire']})")
@@ -229,24 +230,32 @@ def verdict_equilibrage(s):
 
 
 # Motor layout seen from above, north being the USB-C port, clockwise.
-POSITIONS = {'m1': 'NE', 'm2': 'SE', 'm3': 'SO', 'm4': 'NO'}
+ROSE = ['N', 'NE', 'E', 'SE', 'S', 'SO', 'O', 'NO']
 
 
 def contrepoids(s):
-    """The motors pushing hardest carry the heavy side: weight goes opposite."""
+    """The motors pushing hardest carry the heavy side: weight goes opposite.
+
+    Each motor's deviation from the average is summed as a vector on its own
+    corner, read from safety.MOTEURS. This says nothing about the firmware's
+    balance test, which measures vibration per motor: different quantity.
+    """
     m = s.get('moteurs_median')
     if not m:
         return ''
-    nord = m['m1'] + m['m4'] - m['m2'] - m['m3']
-    est = m['m1'] + m['m2'] - m['m3'] - m['m4']
-    lourd = ''
-    if abs(nord) > abs(est) / 2:
-        lourd += 'N' if nord > 0 else 'S'
-    if abs(est) > abs(nord) / 2:
-        lourd += 'E' if est > 0 else 'O'
-    if not lourd:
-        # Opposite corners high together: a yaw torque, not the centre of mass.
-        return 'Ecart en diagonale : lacet, pas le centre de gravite'
+    moyenne = sum(m.values()) / len(m)
+    x = sum((m[n] - moyenne) * v[0] for n, (_, v) in safety.MOTEURS.items())
+    y = sum((m[n] - moyenne) * v[1] for n, (_, v) in safety.MOTEURS.items())
+    if math.hypot(x, y) < 1:
+        # Nothing left after the vector sum: either the motors agree, or two
+        # opposite corners are high together and cancel - a yaw torque, not a
+        # centre of mass that has moved.
+        ecart = sum(abs(v - moyenne) for v in m.values()) / len(m)
+        return ('moteurs equilibres' if ecart < 1 else
+                'Ecart en diagonale : lacet, pas le centre de gravite')
+    # First component is east, second is north, so the compass angle measured
+    # clockwise from north is atan2(east, north) - that is atan2(x, y).
+    lourd = ROSE[int((math.degrees(math.atan2(x, y)) + 22.5) % 360 // 45)]
     oppose = lourd.translate(str.maketrans('NSEO', 'SNOE'))
     return f'Cote lourd {lourd}, contrepoids vers {oppose}'
 
