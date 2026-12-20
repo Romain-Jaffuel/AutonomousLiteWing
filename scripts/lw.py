@@ -1502,45 +1502,91 @@ def calibrer_radio(nom, course_mini=0.3, calme=0.6):
                 vus[i] = (min(lo, x), max(hi, x))
             bouges = [(hi - lo, i) for i, (lo, hi) in vus.items()
                       if hi - lo >= course_mini]
-            if bouges:
-                course, i = max(bouges)
-                lo, hi = vus[i]
-                manches[cle] = {'axe': i, 'mini': lo, 'maxi': hi,
-                                'repos': repos[i]}
-                pris.add(i)
-                print(f'      vu : axe {i}, course {course:.2f}', flush=True)
-                # Let the stick come back before listening for the next one.
-                fin = time.time() + calme
-                while time.time() < fin:
-                    time.sleep(0.02)
-                break
-            time.sleep(0.02)
+            if not bouges:
+                time.sleep(0.02)
+                continue
+            # Identified. Now keep recording THIS axis until it has been still
+            # for a moment: stopping at the detection threshold captured half
+            # a stick's travel, and the midpoint of half a travel is not the
+            # centre - released sticks then commanded full deflection.
+            i = max(bouges)[1]
+            lo, hi = vus[i]
+            immobile, dernier = time.time(), None
+            while time.time() - immobile < calme:
+                if safety.lire_touche() in (b'q', b'Q'):
+                    return 1
+                x = _axes(pygame, j)[i]
+                lo, hi = min(lo, x), max(hi, x)
+                if dernier is None or abs(x - dernier) > 0.02:
+                    immobile, dernier = time.time(), x
+                time.sleep(0.02)
+            manches[cle] = {'axe': i, 'mini': lo, 'maxi': hi,
+                            'repos': repos[i]}
+            pris.add(i)
+            print(f'      vu : axe {i}, de {lo:+.2f} a {hi:+.2f},'
+                  f' repos {repos[i]:+.2f}', flush=True)
+            break
 
-    return enregistrer_radio(nom, manches, materiel)
+    # Wait for the sticks to be released rather than sampling right after
+    # the last gesture and failing: that threw away a good calibration
+    # because the yaw stick was still being held.
+    print('\nLache tous les manches et mets les gaz en bas.', flush=True)
+    fin = time.time() + 20.0
+    while time.time() < fin:
+        axes = _axes(pygame, j)
+        vals = [(cle, manche({'manches': manches}, axes, cle))
+                for cle, _, _ in MANCHES]
+        hors = [c for c, v in vals
+                if abs(v) > (0.05 if c == 'monter' else 0.12)]
+        print('   ' + '  '.join(f'{c} {v:+.2f}' for c, v in vals)
+              + ('   en attente...' if hors else '   ok        '),
+              end='\r', flush=True)
+        if not hors:
+            print()
+            return enregistrer_radio(nom, manches, materiel)
+        time.sleep(0.05)
+    print(f"\n[ECHEC] {', '.join(hors)} ne revient pas a zero apres 20 s."
+          ' Soit le manche ne se recentre pas, soit la course enregistree est'
+          ' fausse : recommence.')
+    return 1
+
+
 
 
 def manche(carte, axes, cle, mort=0.06):
-    """A stick as -1..+1, or 0..1 for the throttle, deadband applied."""
+    """A stick as -1..+1, or 0..1 for the throttle, deadband applied.
+
+    Zero is the position the stick rests at, not the midpoint between the
+    extremes: a gimbal does not sit halfway, and taking the midpoint had every
+    released stick asking for full deflection.
+    """
     d = carte['manches'].get(cle)
     if d is None or d['axe'] >= len(axes):
         return 0.0
-    lo, hi = d['mini'], d['maxi']
+    lo, hi, repos = d['mini'], d['maxi'], d.get('repos', d['mini'])
     if hi - lo < 0.2:
         return 0.0
-    x = (axes[d['axe']] - lo) / (hi - lo)             # 0..1
+    brut = axes[d['axe']]
     if cle == 'monter':
-        return max(0.0, min(1.0, x))
-    x = max(-1.0, min(1.0, x * 2 - 1))                # -1..+1
+        return max(0.0, min(1.0, (brut - lo) / (hi - lo)))
+    cote = (hi - repos) if brut >= repos else (repos - lo)
+    if cote < 0.05:
+        return 0.0
+    x = max(-1.0, min(1.0, (brut - repos) / cote))
     return 0.0 if abs(x) < mort else x
 
 
 def cmd_radio(a):
-    """Fly from the radio, inside the same envelope as vol.
+    """Fly from the radio: altitude on the rangefinder, attitude on the sticks.
 
-    The throttle commands a height, not a thrust: the altitude loop stays on
-    the rangefinder and the sticks only set attitude, so no stick position can
-    ask the flow sensor for something it cannot deliver. Every guard vol has
-    applies, every stop descends on thrust, and only Ctrl+C cuts.
+    Nothing here reads the flow sensor, so nothing here requires one - the
+    pilot is the position loop. That matters because the flow sensor can be
+    dead while the drone is otherwise perfectly flyable, which is exactly the
+    state it was in on 2026-12-19. What this mode does need is checked on the
+    spot rather than inherited from a general pre-flight: a real height
+    reading, a live attitude, and a pack above its resting floor.
+
+    Every stop descends on thrust; only Ctrl+C cuts.
     """
     if a.calibrer:
         return calibrer_radio(a.nom)
@@ -1550,32 +1596,79 @@ def cmd_radio(a):
     if a.hauteur <= 0 or a.hauteur > safety.HAUTEUR_MAX_M:
         raise safety.Refus(f'hauteur {a.hauteur} hors de'
                            f' ]0, {safety.HAUTEUR_MAX_M}] m')
+    if a.mode == 'poussee':
+        safety.verifier_poussee(a.poussee)
     safety.verifier_duree(a.duree, safety.VOL_MAX_S, 'duree')
-    if not a.sans_check:
-        age = _age_dernier_check()
-        if age is None or age > safety.VALIDITE_CHECK_S:
-            print('[STOP] pas de check reussi recent. Lance d abord :')
-            print('    uv run scripts/lw.py check --duree 8')
-            return 1
-        print(f'Check reussi il y a {age:.0f} s.')
 
     pygame, j = ouvrir_radio()
     if j is None:
         return 1
-    print(f'Manche de montee = hauteur jusqu a {a.hauteur:.2f} m, penches =' 
+    cible = (f'hauteur jusqu a {a.hauteur:.2f} m' if a.mode == 'hauteur'
+             else f'poussee jusqu a {a.poussee}')
+    print(f'Manche de montee = {cible}, penches ='
           f' {safety.ANGLE_MAX_PILOTE:.0f} deg, lacet ='
           f' {safety.LACET_MAX_PILOTE:.0f} deg/s, {a.duree:.0f} s maximum.')
-    print('/!\\ la garde de derive n est PAS une protection : zone degagee,'
-          ' doigt sur Ctrl+C.')
+    if a.mode == 'poussee':
+        print('Le manche commande la poussee : rien ne tient l altitude a ta'
+              ' place, et rien ne peut pousser sans toi.')
+    else:
+        print('/!\\ mode hauteur : c est le firmware qui decide de la poussee'
+              ' pour tenir l altitude. Si le telemetre ment, il pousse seul.')
+    print('/!\\ aucune tenue de position et aucune garde de derive : le drone'
+          ' ira ou tu le penches.')
+    print('    zone degagee, vol court, doigt sur Ctrl+C.')
 
     cf = connecter(attente_toc=3.0)
     safety.appliquer_reglages(cf)
+    # Without a rangefinder there is no altitude loop to hold anything: asking
+    # the firmware to hold a height it cannot measure sends the thrust to the
+    # ceiling. So the mode follows the hardware instead of the operator having
+    # to know, and remember, which flag to pass.
+    try:
+        if (a.mode == 'hauteur'
+                and cf.param.get_value('deck.bcZRanger2') in (0, '0')):
+            print('Pas de telemetre : pilotage en POUSSEE.')
+            a.mode = 'poussee'
+    except Exception:
+        pass
     enr = Enregistreur(cf, lambda: 0, 'radio',
                        emetteur=Emetteur(PORT_TELEMETRIE,
                                          sum(1000 // p for p, _ in BLOCS.values())))
     enr.demarrer()
-    if {'flux', 'etat', 'moteurs'} - {b.name for b in enr.ouverts}:
+    # etat carries the height and the attitude this mode flies on, moteurs the
+    # thrust a descent needs. flux is logged when it exists but is not
+    # required: this mode never reads it.
+    if {'etat', 'moteurs'} - {b.name for b in enr.ouverts}:
         print('[STOP] blocs de log incomplets, vol annule')
+        enr.arreter()
+        cf.close_link()
+        return 1
+
+    # What this mode actually needs, verified now rather than inherited from
+    # a pre-flight that also judges a sensor this mode never reads.
+    time.sleep(0.6)
+    zr = enr.valeur('etat', 'range.zrange')
+    vbat = enr.valeur('etat', 'pm.vbat')
+    if 'etat' not in enr.derniere:
+        print('[STOP] aucune donnee de vol recue')
+        probleme = True
+    elif a.mode == 'hauteur' and zr >= safety.ZRANGE_MAX_MM:
+        # 0 mm is what a VL53L1X reads on the ground, below its minimum range,
+        # so only the top of the type means "no sensor". Checking for a
+        # plausible flight height here refused to start a drone sitting on the
+        # floor, which is where it always starts.
+        print(f'[STOP] telemetre a {zr:.0f} mm : ce n est pas une mesure, et'
+              ' c est elle qui tient l altitude. --mode poussee s en passe.')
+        probleme = True
+    elif vbat and vbat < safety.VBAT_REPOS_MINI:
+        print(f'[STOP] batterie {vbat:.2f} V au repos, minimum'
+              f' {safety.VBAT_REPOS_MINI} V')
+        probleme = True
+    else:
+        probleme = False
+        print(f'Telemetre {zr:.0f} mm, batterie {vbat:.2f} V, assiette'
+              f' {enr.assiette[0]:+.1f} / {enr.assiette[1]:+.1f} deg.')
+    if probleme:
         enr.arreter()
         cf.close_link()
         return 1
@@ -1584,10 +1677,28 @@ def cmd_radio(a):
     # not start until it reads bottom, and while it stays there the commanded
     # height is zero, so the drone sits still. That is how a radio already
     # works, and it is one less thing to explain.
-    print('Mets le manche de montee tout en bas...', flush=True)
-    while manche(carte, _axes(pygame, j), 'monter') > 0.05:
+    # One wait, not a refusal: sticks at rest and throttle at the bottom.
+    # Nothing is sent to the motors until it is satisfied.
+    print('Lache les manches et mets les gaz en bas...', flush=True)
+    while True:
+        axes = _axes(pygame, j)
+        vals = [(cle, manche(carte, axes, cle)) for cle, _, _ in MANCHES]
+        hors = [c for c, v in vals
+                if abs(v) > (0.05 if c == 'monter' else 0.12)]
+        print('   ' + '  '.join(f'{c} {v:+.2f}' for c, v in vals)
+              + ('   en attente...' if hors else '   ok        '),
+              end='\r', flush=True)
         cf.commander.send_setpoint(0, 0, 0, 0)
+        if not hors:
+            print()
+            break
+        if safety.lire_touche() is not None:
+            print('\n[STOP] abandon au clavier')
+            enr.arreter()
+            cf.close_link()
+            return 1
         time.sleep(safety.PAS_SETPOINT)
+
     print('Pret. Monte le manche pour decoller, toute touche fait descendre,'
           ' Ctrl+C coupe.', flush=True)
 
@@ -1597,27 +1708,33 @@ def cmd_radio(a):
     try:
         while motif is None:
             axes = _axes(pygame, j)
-            cf.commander.send_zdistance_setpoint(
-                manche(carte, axes, 'pencher_cote') * safety.ANGLE_MAX_PILOTE,
-                manche(carte, axes, 'pencher_avant') * safety.ANGLE_MAX_PILOTE,
-                manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE,
-                manche(carte, axes, 'monter') * a.hauteur)
+            roulis = manche(carte, axes, 'pencher_cote') * safety.ANGLE_MAX_PILOTE
+            tangage = manche(carte, axes, 'pencher_avant') * safety.ANGLE_MAX_PILOTE
+            lacet = manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE
+            monte = manche(carte, axes, 'monter')
+            if a.mode == 'hauteur':
+                cf.commander.send_zdistance_setpoint(roulis, tangage, lacet,
+                                                     monte * a.hauteur)
+            else:
+                # Thrust straight from the stick: no sensor is involved, so
+                # this flies with the module dead. The altitude is entirely
+                # the pilot's.
+                cf.commander.send_setpoint(roulis, tangage, lacet,
+                                           safety.borner(monte * a.poussee))
 
             vbat = enr.valeur('etat', 'pm.vbat')
             h = enr.valeur('etat', 'range.zrange') / 1000.0
             if h > safety.HAUTEUR_VOL_M and not decolle:
                 decolle, origine = True, enr.derive
             r, p = enr.assiette
-            muet = time.time() - enr.vu_flux
-            if not safety.hauteur_valide(h * 1000):
+            if a.mode == 'hauteur' and h * 1000 >= safety.ZRANGE_MAX_MM:
                 motif = f'telemetre a {h*1000:.0f} mm : plus de mesure'
             elif safety.assiette_excessive(r, p):
                 motif = f'assiette {max(abs(r), abs(p)):.0f} deg'
-            elif enr.recu_flux and muet > safety.SILENCE_FLUX_S:
-                motif = f'flux muet depuis {muet:.1f} s'
             elif vbat and vbat < safety.VBAT_PLANCHER:
                 motif = f'batterie {vbat:.2f} V sous le plancher'
-            elif h > a.hauteur + safety.MARGE_HAUTEUR_M:
+            elif (a.mode == 'hauteur'
+                    and h > a.hauteur + safety.MARGE_HAUTEUR_M):
                 motif = f'hauteur {h:.2f} m au-dessus de la consigne'
             elif time.time() - debut > a.duree:
                 motif = 'duree atteinte'
@@ -2011,12 +2128,17 @@ def main():
                     help='nom de la calibration (data/calib/)')
     rc.add_argument('--calibrer', action='store_true',
                    help='apprendre le mapping des manches, sans drone')
+    rc.add_argument('--mode', choices=('poussee', 'hauteur'), default='poussee',
+                   help='poussee : le manche commande la poussee (defaut).'
+                        ' hauteur : le firmware tient une altitude au'
+                        ' telemetre, et decide donc de la poussee lui-meme')
     rc.add_argument('--hauteur', type=float, default=0.25,
-                   help='hauteur a manche des gaz a fond (defaut 0.25 m)')
+                   help='hauteur a manche a fond, mode hauteur (defaut 0.25 m)')
+    rc.add_argument('--poussee', type=int, default=45000,
+                   help='poussee a manche a fond, mode poussee (defaut 45000)')
     rc.add_argument('--duree', type=float, default=10.0,
                    help='secondes maximum de vol (defaut 10)')
     rc.add_argument('--note', default='', help='champ libre repris dans run.txt')
-    rc.add_argument('--sans-check', action='store_true', dest='sans_check')
     rc.set_defaults(fn=cmd_radio)
 
     t = sous.add_parser('telemetrie', help='mesures du module vers vision.py, sans moteur')
