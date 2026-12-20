@@ -1378,6 +1378,7 @@ MOTION_VALIDE = 0xB0        # flowdeck_v1v2.c: anything else is never enqueued
 T1_BANDE = (0.70, 1.30)     # fraction of the commanded distance
 T1_ECART = 0.10             # m, between repetitions and on the return
 T1_REPOS = 0.10             # m, allowed drift while still
+T1_GESTE = 3.0              # s, the window the operator has to make the move
 
 
 def _attendre_touche(message):
@@ -1393,9 +1394,12 @@ def cmd_t1(a):
 
     Moving the drone a measured distance by hand and reading what
     stateEstimate does with it separates a real drift from a blind estimate.
-    Every gesture waits for a keypress rather than a timer, because a test
-    that starts while the operator is still reading the screen measures
-    nothing.
+
+    Nothing is typed once it starts. Both hands are needed to hold the drone
+    steady over the surface, so asking for a keypress between gestures meant
+    the drone went back on the table every time - which is where the filter
+    diverges, and three runs were lost to it. A countdown and a fixed window
+    are what check already does, and check is the gesture that works.
 
     The filter is not identical on the ground: with quadIsFlying false the
     prediction integrates the whole accelerometer instead of z alone, and the
@@ -1403,19 +1407,14 @@ def cmd_t1(a):
     on that flag, so the chain under test is the real one, but this is not a
     flight.
     """
-    print('Aucun moteur ne tourne.\n')
-    print('Montage, sans rien de special :')
-    print('  1. une surface texturee et mate POSEE SUR LA TABLE, qui ne bouge'
-          ' plus de tout le test (planche, journal, carton)')
-    print('  2. ta regle a cote d elle, deux reperes a'
-          f' {a.distance*100:.0f} cm')
-    print('  3. le drone TENU A LA MAIN, 15 a 25 cm au-dessus d elle')
-    print('Tu deplaces le DRONE au-dessus de la surface. La surface ne bouge'
-          ' jamais :')
-    print('  - le drone pose sur un livre regarde la couverture du livre, a'
-          ' 2 cm : le capteur n y est pas net et le test ne mesure rien ;')
-    print('  - glisser la surface sous un drone immobile donne le flux a l'
-          ' envers, donc le signe inverse de celui qu on cherche.\n')
+    print('Aucun moteur ne tourne. Rien a taper une fois lance.\n')
+    print('  1. Pose le carton sur la table. Il ne bouge plus jusqu a la fin.')
+    print(f'  2. Trace deux reperes a {a.distance*100:.0f} cm dessus.')
+    print('  3. Prends le drone dans la main.\n')
+    print('Le drone reste dans ta main a 20 cm au-dessus du carton, du debut'
+          ' a la fin.')
+    print('Ne le pose jamais. Le script annonce chaque geste et compte pour'
+          ' toi.\n')
 
     cf = connecter(attente_toc=3.0)
     stop = threading.Event()
@@ -1438,8 +1437,10 @@ def cmd_t1(a):
     debut = time.time()
     gestes, repos = [], None
     try:
-        _attendre_touche(f'\n>>> Repos : tiens le drone immobile EN L AIR'
-                         f' {a.repos:.0f} s. Appuie pour demarrer.')
+        _attendre_touche(f'\n>>> Prends le drone en main au-dessus du carton,'
+                         ' puis appuie sur une touche.'
+                         f'\n    Derniere frappe du test : apres ca, garde-le'
+                         f' en main. Repos de {a.repos:.0f} s pour commencer.')
         x0, y0 = enr.derive
         t0 = time.time()
         extremes = [x0, x0, y0, y0]
@@ -1463,20 +1464,23 @@ def cmd_t1(a):
                     consignes.append('retour au point de depart')
         for n, consigne in enumerate(consignes, 1):
             rep = (n - 1) // (2 if a.retours else 1) % a.repetitions + 1
-            _attendre_touche(f'\n>>> [{n}/{len(consignes)}] Deplace le'
-                             f' DRONE {consigne}'
-                             '\n    1. tiens-le au repere de depart, en l air'
-                             '  -> appuie sur une touche')
-            # The filter is reset here, not once at the start: between two
-            # keypresses the drone is wherever the hand left it, out of focus,
-            # and the estimate ran up tens of metres before the first gesture
-            # began. Resetting per gesture bounds the drift to the gesture.
-            print(f'    ... tiens-le immobile {stab:.0f} s, remise a zero')
+            print(f'\n>>> [{n}/{len(consignes)}] {consigne}')
+            print('    Mets le drone au-dessus du PREMIER repere.')
+            for k in range(3, 0, -1):
+                print(f'      {k}')
+                time.sleep(1.0)
+            # Reset per gesture, not once at the start: the estimate ran up
+            # tens of metres between gestures and a 20 cm move was read on a
+            # counter already metres off.
+            print(f'    NE BOUGE PLUS pendant {stab:.0f} s')
             safety.reinitialiser_estimateur(cf)
             ha = enr.valeur('diag', 'range.zrange')
             xa, ya = enr.derive
-            _attendre_touche('    2. amene-le a l autre repere, immobile'
-                             '      -> appuie a nouveau')
+            print(f'    >>> MAINTENANT : {consigne}, tu as'
+                  f' {T1_GESTE:.0f} s')
+            time.sleep(T1_GESTE)
+            print('    STOP, immobile')
+            time.sleep(0.3)
             hb = enr.valeur('diag', 'range.zrange')
             xb, yb = enr.derive
             gestes.append((rep, consigne, xb - xa, yb - ya, min(ha, hb)))
