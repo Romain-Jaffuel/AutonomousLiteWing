@@ -1992,6 +1992,7 @@ def cmd_radio(a):
           ' Ctrl+C coupe.', flush=True)
 
     motif, decolle, origine, t_bas = None, False, [None], None
+    repos_mm = zr                      # height while standing, before takeoff
     safety.mode_direct_tty()
     debut = time.time()
     try:
@@ -2059,7 +2060,12 @@ def cmd_radio(a):
 
             vbat = enr.valeur('etat', 'pm.vbat')
             h = enr.valeur('etat', 'range.zrange') / 1000.0
-            if h > safety.HAUTEUR_VOL_M and not decolle:
+            # Liftoff is height above where it was standing, with the
+            # throttle up - not height alone. Standing across two books the
+            # sensor already reads 150 mm, so a bare threshold called it
+            # airborne before a motor turned.
+            if (monte >= MANCHE_MINI and not decolle
+                    and h * 1000 > repos_mm + safety.HAUTEUR_VOL_M * 1000):
                 decolle = True
                 # The estimate is cleared in the air, as vol does it. On the
                 # ground the flow sensor is out of focus, nothing corrects the
