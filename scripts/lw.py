@@ -990,7 +990,11 @@ def planer(cf, a, etat):
     that conversion is degenerate exactly when the position loop needs it.
     """
     def envoyer(z):
-        cf.commander.send_zdistance_setpoint(a.trim_roll, a.trim_pitch, 0, z)
+        # Pitch negated for the same reason as in radio: this call packs it as
+        # is while send_setpoint packs -pitch, so --trim-pitch pointed one way
+        # here and the other way in ramp. Zero either way, which is why it
+        # never showed, but a trim would have gone backwards.
+        cf.commander.send_zdistance_setpoint(a.trim_roll, -a.trim_pitch, 0, z)
 
     # The target goes out at once. zdistance is an absolute altitude command,
     # so ramping it from 0 asks the firmware to stay on the ground: the drone
