@@ -121,19 +121,19 @@ SHUTTER_PLAFOND = 8191     # the PMW3901's own ceiling; above it is not a value
 ZRANGE_MAX_MM = 4000
 
 
-def hauteur_valide(zrange_mm, en_vol=False):
+def hauteur_valide(zrange_mm, sous_poussee=False):
     """True while the module is still measuring.
 
-    On the ground 0 mm is what a VL53L1X reads below its minimum range, so it
-    is an answer like any other, and refusing it grounds a sound drone - which
-    is where every flight starts. In the air it is not an answer: the altitude
-    loop would read it as sitting on the floor and push. With a module whose
-    contact comes and goes, that is a real way to lose a drone to the ceiling.
-    The top of the type is never an answer.
+    At rest 0 mm is what a VL53L1X reads below its minimum range, so it is an
+    answer like any other, and refusing it grounds a sound drone sitting flat.
+    Under power it is not an answer: the firmware holds altitude on this
+    reading, a 0 tells it the drone is still on the floor, and it answered a
+    flat 0 by saturating all four motors inside a quarter of a second. The top
+    of the type is never an answer.
     """
     if zrange_mm >= ZRANGE_MAX_MM:
         return False
-    return zrange_mm > 0 or not en_vol
+    return zrange_mm > 0 or not sous_poussee
 
 
 # A healthy sensor moved by hand sums hundreds of units over a few seconds, a

@@ -1201,6 +1201,18 @@ def cmd_vol(a):
                   ' la boucle d altitude volerait sans retour. Coupe et'
                   ' rallume le drone.')
             return 1
+        # 0 mm is a sound sensor reading below its minimum range, so it is no
+        # reason to ground the drone - but it is no reason to let it climb
+        # either. The firmware holds altitude on this number and reads a 0 as
+        # "still down", which is how four motors reached saturation while the
+        # drone sat flat on the floor. It needs a height to close on before
+        # the first setpoint, not after.
+        if zr == 0:
+            print('[STOP] telemetre a 0 mm : le drone est sous la distance'
+                  ' minimale du capteur, la boucle d altitude n aurait rien a'
+                  ' suivre. Pose-le sur une surface plate et large, quelques'
+                  ' centimetres plus haut, et relance le check.')
+            return 1
 
         plafond = min(a.hauteur + safety.MARGE_HAUTEUR_M, safety.HAUTEUR_MAX_M)
         stab = safety.DELAI_RESET_S + safety.CONVERGENCE_S
@@ -1241,7 +1253,7 @@ def cmd_vol(a):
                 # drone is sliding, and the flow sensor cannot see it do that:
                 # it is out of focus below 80 mm, so no guard would catch the
                 # runaway. Stop instead of waiting for a wall.
-                if not safety.hauteur_valide(zr, etat['decolle']):
+                if not safety.hauteur_valide(zr, True):
                     # First in the chain: the altitude loop flies on this, and
                     # with no reading it climbs until something stops it.
                     etat['motif'] = (f'telemetre a {zr:.0f} mm : plus de'
@@ -1930,7 +1942,7 @@ def cmd_radio(a):
                 decolle, origine = True, enr.derive
             r, p = enr.assiette
             if a.mode == 'hauteur' and not safety.hauteur_valide(h * 1000,
-                                                                 decolle):
+                                                                 True):
                 motif = f'telemetre a {h*1000:.0f} mm : plus de mesure'
             elif safety.assiette_excessive(r, p):
                 motif = f'assiette {max(abs(r), abs(p)):.0f} deg'
