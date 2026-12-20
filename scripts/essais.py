@@ -102,8 +102,12 @@ def essai_radio_hauteur():
          all(e[4] > 0 for e in zd)),
         ('gaz en haut : une consigne de hauteur part',
          len(zd) > 0),
-        ('hauteur demandee = manche x --hauteur',
-         all(abs(e[4] - 0.6 * 0.15) < 1e-4 for e in zd)),
+        # Stick at 60 % maps onto 8 cm .. 15 cm, not 0 .. 15 cm: full
+        # throttle used to be the only way to hold 15 cm.
+        ('hauteur demandee entre le plancher de vol et --hauteur',
+         all(0.08 - 1e-6 <= e[4] <= 0.15 + 1e-6 for e in zd)),
+        ('manche a 60 % ne demande pas le maximum',
+         all(e[4] < 0.15 - 0.005 for e in zd)),
         # send_zdistance_setpoint packs pitch as is and send_setpoint packs
         # -pitch, so north on the wire is a negative pitch in both.
         ('manche avant = tangage negatif sur le fil, donc le nord',

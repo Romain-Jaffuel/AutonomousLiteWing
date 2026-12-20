@@ -2017,8 +2017,11 @@ def cmd_radio(a):
                        * safety.ANGLE_MAX_PILOTE + a.trim_pitch)
             lacet = manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE
             monte = manche(carte, axes, 'monter')
-            cmd['v'] = int(monte * (a.hauteur * 1000 if a.mode == 'hauteur'
-                                    else a.poussee))
+            cmd['v'] = int(monte * a.poussee) if a.mode == 'poussee' else (
+                0 if monte < MANCHE_MINI else int(1000 * (
+                    safety.HAUTEUR_VOL_M + (monte - MANCHE_MINI)
+                    / (1.0 - MANCHE_MINI) * (a.hauteur
+                                             - safety.HAUTEUR_VOL_M))))
             if a.mode == 'hauteur':
                 # A zdistance of 0 does not mean "stay down": the firmware's
                 # altitude loop answered it by spinning all four motors to
@@ -2032,9 +2035,17 @@ def cmd_radio(a):
                 if monte < MANCHE_MINI:
                     cf.commander.send_setpoint(0, 0, 0, 0)
                 else:
+                    # The stick spans the heights the drone can actually hold,
+                    # not zero to the ceiling. Mapped from zero it took full
+                    # throttle just to stay at 15 cm, with no room left to
+                    # climb and none to descend gently; and everything under a
+                    # third of the stick commanded a height below the flow
+                    # sensor's focus, where nothing works anyway.
+                    part = (monte - MANCHE_MINI) / (1.0 - MANCHE_MINI)
+                    z = safety.HAUTEUR_VOL_M + part * (a.hauteur
+                                                       - safety.HAUTEUR_VOL_M)
                     cf.commander.send_zdistance_setpoint(roulis, -tangage,
-                                                         lacet,
-                                                         monte * a.hauteur)
+                                                         lacet, z)
             else:
                 # Thrust straight from the stick: no sensor is involved, so
                 # this flies with the module dead, and the altitude is
