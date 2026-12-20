@@ -1379,6 +1379,7 @@ T1_BANDE = (0.70, 1.30)     # fraction of the commanded distance
 T1_ECART = 0.10             # m, between repetitions and on the return
 T1_REPOS = 0.10             # m, allowed drift while still
 T1_GESTE = 3.0              # s, the window the operator has to make the move
+T1_MONTEE_S = 15.0          # s, waiting for the drone to be raised into focus
 
 
 def _attendre_touche(message):
@@ -1411,8 +1412,11 @@ def cmd_t1(a):
     print('  1. Pose le carton sur la table. Il ne bouge plus jusqu a la fin.')
     print(f'  2. Trace deux reperes a {a.distance*100:.0f} cm dessus.')
     print('  3. Prends le drone dans la main.\n')
-    print('Le drone reste dans ta main a 20 cm au-dessus du carton, du debut'
-          ' a la fin.')
+    print(f'Le drone reste dans ta main au moins'
+          f' {safety.HAUTEUR_VOL_M*100:.0f} cm au-dessus du carton - vise'
+          ' 20 cm, soit une main a plat sous lui.')
+    print('Le script affiche la hauteur mesuree avant chaque geste et ne'
+          ' demarre pas tant qu elle est trop basse.')
     print('Ne le pose jamais. Le script annonce chaque geste et compte pour'
           ' toi.\n')
 
@@ -1466,8 +1470,20 @@ def cmd_t1(a):
             rep = (n - 1) // (2 if a.retours else 1) % a.repetitions + 1
             print(f'\n>>> [{n}/{len(consignes)}] {consigne}')
             print('    Mets le drone au-dessus du PREMIER repere.')
+            # The height is shown live, and the gesture does not start until
+            # it is right. Judging 20 cm by eye failed by a factor of three:
+            # six gestures were made at 6 cm and all six were thrown away,
+            # which the operator only learned at the end.
             for k in range(3, 0, -1):
-                print(f'      {k}')
+                print(f'      {k}   hauteur'
+                      f" {enr.valeur('diag', 'range.zrange'):.0f} mm")
+                time.sleep(1.0)
+            limite = time.time() + T1_MONTEE_S
+            while (enr.valeur('diag', 'range.zrange')
+                    < safety.HAUTEUR_VOL_M * 1000 and time.time() < limite):
+                print(f"      TROP BAS :"
+                      f" {enr.valeur('diag', 'range.zrange'):.0f} mm, monte"
+                      f" au-dessus de {safety.HAUTEUR_VOL_M*100:.0f} cm")
                 time.sleep(1.0)
             # Reset per gesture, not once at the start: the estimate ran up
             # tens of metres between gestures and a 20 cm move was read on a
