@@ -221,6 +221,7 @@ class Enregistreur:
         self.origine_ms = None
         self.dossier = None
         self.fichiers = {}
+        self.decks = {}
         # Last row per block, and how many arrived. The ramp reads the voltage
         # from the first; the second is how a diagnostic run shows what the
         # link actually delivered instead of leaving it to be guessed after.
@@ -264,6 +265,16 @@ class Enregistreur:
 
     def demarrer(self):
         from cflib.crazyflie.log import LogConfig
+        # Which module sensors the firmware found, captured now because the
+        # flags are written by the startup probe alone: a run folder without
+        # them cannot say afterwards whether the flow sensor was even there,
+        # and this module's contact comes and goes.
+        for nom, cle in (('deck.bcFlow2', 'flux_detecte'),
+                         ('deck.bcZRanger2', 'telemetre_detecte')):
+            try:
+                self.decks[cle] = int(self.cf.param.get_value(nom))
+            except Exception:
+                self.decks[cle] = -1
         self.dossier = os.path.join(
             DOSSIER_RUNS, datetime.now().strftime('%Y-%m-%d_%H%M%S'))
         os.makedirs(self.dossier, exist_ok=True)
@@ -321,10 +332,11 @@ class Enregistreur:
         """The CSVs are already on disk; this only adds the run description."""
         with open(os.path.join(self.dossier, 'run.txt'), 'w',
                   encoding='utf-8', newline='\n') as f:
-            f.write(f'mode      = {self.mode}\n')
-            f.write(f'date      = {datetime.now().isoformat(timespec="seconds")}\n')
-            for k, v in meta.items():
-                f.write(f'{k:9} = {v}\n')
+            f.write(f'{"mode":17} = {self.mode}\n')
+            f.write(f'{"date":17} = '
+                    f'{datetime.now().isoformat(timespec="seconds")}\n')
+            for k, v in {**meta, **self.decks}.items():
+                f.write(f'{k:17} = {v}\n')
         return self.dossier
 
 
@@ -1187,7 +1199,7 @@ def cmd_vol(a):
                 # drone is sliding, and the flow sensor cannot see it do that:
                 # it is out of focus below 80 mm, so no guard would catch the
                 # runaway. Stop instead of waiting for a wall.
-                if not safety.hauteur_valide(zr):
+                if not safety.hauteur_valide(zr, etat['decolle']):
                     # First in the chain: the altitude loop flies on this, and
                     # with no reading it climbs until something stops it.
                     etat['motif'] = (f'telemetre a {zr:.0f} mm : plus de'
@@ -1543,8 +1555,19 @@ def ouvrir_radio():
 
 
 def _axes(pygame, j):
+    """Stick positions, or None once the radio is gone.
+
+    Unplugged mid-flight, pygame keeps returning the last positions it saw, so
+    the drone would hold the throttle it had and fly on with nobody at the
+    controls. The device count is what actually drops.
+    """
     pygame.event.pump()
-    return [j.get_axis(i) for i in range(j.get_numaxes())]
+    if pygame.joystick.get_count() == 0 or not j.get_init():
+        return None
+    try:
+        return [j.get_axis(i) for i in range(j.get_numaxes())]
+    except pygame.error:
+        return None
 
 
 def calibrer_radio(nom, course_mini=0.3, calme=0.6):
@@ -1563,14 +1586,25 @@ def calibrer_radio(nom, course_mini=0.3, calme=0.6):
     print(f'{materiel}')
     print('Bouge un manche a la fois, en entier. q pour abandonner.\n')
     manches, pris = {}, set()
+
+    def lire():
+        a = _axes(pygame, j)
+        if a is None:
+            print('\n[STOP] manette debranchee')
+        return a
+
     for cle, geste, effet in MANCHES:
         print(f'  Bouge {geste}  ->  {effet}', flush=True)
-        repos = _axes(pygame, j)
+        repos = lire()
+        if repos is None:
+            return 1
         vus = {}
         while True:
             if safety.lire_touche() in (b'q', b'Q'):
                 return 1
-            a = _axes(pygame, j)
+            a = lire()
+            if a is None:
+                return 1
             for i, (r, x) in enumerate(zip(repos, a)):
                 if i in pris:
                     continue
@@ -1591,7 +1625,10 @@ def calibrer_radio(nom, course_mini=0.3, calme=0.6):
             while time.time() - immobile < calme:
                 if safety.lire_touche() in (b'q', b'Q'):
                     return 1
-                x = _axes(pygame, j)[i]
+                a = lire()
+                if a is None:
+                    return 1
+                x = a[i]
                 lo, hi = min(lo, x), max(hi, x)
                 if dernier is None or abs(x - dernier) > 0.02:
                     immobile, dernier = time.time(), x
@@ -1609,7 +1646,9 @@ def calibrer_radio(nom, course_mini=0.3, calme=0.6):
     print('\nLache tous les manches et mets les gaz en bas.', flush=True)
     fin = time.time() + 20.0
     while time.time() < fin:
-        axes = _axes(pygame, j)
+        axes = lire()
+        if axes is None:
+            return 1
         vals = [(cle, manche({'manches': manches}, axes, cle))
                 for cle, _, _ in MANCHES]
         hors = [c for c, v in vals
@@ -1768,6 +1807,11 @@ def cmd_radio(a):
     print('Lache les manches et mets les gaz en bas...', flush=True)
     while True:
         axes = _axes(pygame, j)
+        if axes is None:
+            print('\n[STOP] manette absente')
+            enr.arreter()
+            cf.close_link()
+            return 1
         vals = [(cle, manche(carte, axes, cle)) for cle, _, _ in MANCHES]
         hors = [c for c, v in vals
                 if abs(v) > (0.05 if c == 'monter' else 0.12)]
@@ -1794,6 +1838,11 @@ def cmd_radio(a):
     try:
         while motif is None:
             axes = _axes(pygame, j)
+            if axes is None:
+                # Descent, not a cut: nobody is holding the sticks any more,
+                # but the drone is still up.
+                motif = 'manette perdue'
+                break
             roulis = manche(carte, axes, 'pencher_cote') * safety.ANGLE_MAX_PILOTE
             tangage = manche(carte, axes, 'pencher_avant') * safety.ANGLE_MAX_PILOTE
             lacet = manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE
@@ -1822,7 +1871,8 @@ def cmd_radio(a):
             if h > safety.HAUTEUR_VOL_M and not decolle:
                 decolle, origine = True, enr.derive
             r, p = enr.assiette
-            if a.mode == 'hauteur' and h * 1000 >= safety.ZRANGE_MAX_MM:
+            if a.mode == 'hauteur' and not safety.hauteur_valide(h * 1000,
+                                                                 decolle):
                 motif = f'telemetre a {h*1000:.0f} mm : plus de mesure'
             elif safety.assiette_excessive(r, p):
                 motif = f'assiette {max(abs(r), abs(p)):.0f} deg'

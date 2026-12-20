@@ -114,12 +114,19 @@ SQUAL_MINI = 30           # informative only, not a go/no-go
 ZRANGE_MAX_MM = 4000
 
 
-def hauteur_valide(zrange_mm):
-    """True while the module is still measuring. 0 mm is what a VL53L1X reads
-    sitting on the ground, below its minimum range, so it is an answer like any
-    other and refusing it grounded a sound drone - which is where every flight
-    starts. The top of the type is not an answer."""
-    return zrange_mm < ZRANGE_MAX_MM
+def hauteur_valide(zrange_mm, en_vol=False):
+    """True while the module is still measuring.
+
+    On the ground 0 mm is what a VL53L1X reads below its minimum range, so it
+    is an answer like any other, and refusing it grounds a sound drone - which
+    is where every flight starts. In the air it is not an answer: the altitude
+    loop would read it as sitting on the floor and push. With a module whose
+    contact comes and goes, that is a real way to lose a drone to the ceiling.
+    The top of the type is never an answer.
+    """
+    if zrange_mm >= ZRANGE_MAX_MM:
+        return False
+    return zrange_mm > 0 or not en_vol
 
 
 # A healthy sensor moved by hand sums hundreds of units over a few seconds, a
