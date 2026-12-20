@@ -1432,12 +1432,13 @@ def cmd_t1(a):
     threading.Thread(target=tenir, daemon=True).start()
     safety.appliquer_reglages(cf)          # estimator 2 + reset + convergence
     safety.mode_direct_tty()
+    stab = safety.DELAI_RESET_S + safety.CONVERGENCE_S
     enr = Enregistreur(cf, lambda: 0, 't1', blocs=BLOCS_T1)
     enr.demarrer()
     debut = time.time()
     gestes, repos = [], None
     try:
-        _attendre_touche(f'\n>>> Repos : laisse le drone immobile'
+        _attendre_touche(f'\n>>> Repos : tiens le drone immobile EN L AIR'
                          f' {a.repos:.0f} s. Appuie pour demarrer.')
         x0, y0 = enr.derive
         t0 = time.time()
@@ -1464,14 +1465,25 @@ def cmd_t1(a):
             rep = (n - 1) // (2 if a.retours else 1) % a.repetitions + 1
             _attendre_touche(f'\n>>> [{n}/{len(consignes)}] Deplace le'
                              f' DRONE {consigne}'
-                             '\n    1. tiens-le au repere de depart, immobile'
+                             '\n    1. tiens-le au repere de depart, en l air'
                              '  -> appuie sur une touche')
+            # The filter is reset here, not once at the start: between two
+            # keypresses the drone is wherever the hand left it, out of focus,
+            # and the estimate ran up tens of metres before the first gesture
+            # began. Resetting per gesture bounds the drift to the gesture.
+            print(f'    ... tiens-le immobile {stab:.0f} s, remise a zero')
+            safety.reinitialiser_estimateur(cf)
+            ha = enr.valeur('diag', 'range.zrange')
             xa, ya = enr.derive
             _attendre_touche('    2. amene-le a l autre repere, immobile'
                              '      -> appuie a nouveau')
+            hb = enr.valeur('diag', 'range.zrange')
             xb, yb = enr.derive
-            gestes.append((rep, consigne, xb - xa, yb - ya))
-            print(f'    dx {xb - xa:+.3f} m   dy {yb - ya:+.3f} m')
+            gestes.append((rep, consigne, xb - xa, yb - ya, min(ha, hb)))
+            net = min(ha, hb) >= safety.HAUTEUR_VOL_M * 1000
+            print(f'    dx {xb - xa:+.3f} m   dy {yb - ya:+.3f} m'
+                  f'   hauteur {ha:.0f} -> {hb:.0f} mm'
+                  + ('' if net else '   [HORS NETTETE, geste ignore]'))
     except KeyboardInterrupt:
         print('\n[STOP] Ctrl+C')
     finally:
@@ -1491,33 +1503,35 @@ def cmd_t1(a):
           f' ({100*recu/max(attendu,1):.0f} %)')
     import analyse
     diag = analyse.lire_csv(os.path.join(enr.dossier, 'diag.csv'))
-    z = sorted(e['zrange'] for e in diag) if diag else []
-    h = z[len(z) // 2] / 1000.0 if z else 0.0
-    # Printed before anything else because it decides whether the rest means
-    # anything. HAUTEUR_VOL_M is the PMW3901's focus limit: under it the
-    # sensor sends nothing usable, the filter integrates accelerometer bias,
-    # and the gestures ride on tens of metres of drift.
-    if h and h < safety.HAUTEUR_VOL_M:
-        print(f'FAIL  hauteur : mediane {h*100:.0f} cm, sous les'
-              f' {safety.HAUTEUR_VOL_M*100:.0f} cm de nettete du capteur.'
-              ' Test nul : rien en dessous ne veut dire quoi que ce soit.'
-              ' Tiens le drone plus haut au-dessus de la surface.')
+    # No run-wide height verdict: between keypresses the drone rests on the
+    # table, so a median over the whole run describes the waiting and not the
+    # gestures. Focus is judged gesture by gesture instead.
+    hors = [g for g in gestes if g[4] < safety.HAUTEUR_VOL_M * 1000]
+    if hors:
+        print(f'FAIL  nettete : {len(hors)} geste(s) sur {len(gestes)} faits'
+              f' sous {safety.HAUTEUR_VOL_M*100:.0f} cm, ignores')
+    gestes = [g for g in gestes if g[4] >= safety.HAUTEUR_VOL_M * 1000]
+    # The height the gestures were actually done at, not the run's: it scales
+    # the pixel count the flow should have produced.
+    hs = sorted(g[4] for g in gestes)
+    h = hs[len(hs) // 2] / 1000.0 if hs else 0.0
     if repos:
         etat = 'PASS' if max(repos) <= T1_REPOS else 'FAIL'
         print(f'{etat}  repos : {repos[0]:.3f} m en x, {repos[1]:.3f} m en y'
-              f' (maximum {T1_REPOS})')
+              f' (maximum {T1_REPOS}, informatif : chaque geste repart d un'
+              ' filtre remis a zero)')
     if not gestes:
-        print('FAIL  aucun geste enregistre')
+        print('FAIL  aucun geste exploitable')
         return 1
 
     print(f"\n{'geste':34} {'dx (m)':>9} {'dy (m)':>9}")
-    for rep, consigne, dx, dy in gestes:
+    for rep, consigne, dx, dy, _ in gestes:
         print(f'  {rep} {consigne:30} {dx:+9.3f} {dy:+9.3f}')
 
     code = 0
     bas, haut = a.distance * T1_BANDE[0], a.distance * T1_BANDE[1]
     for libelle, mot in (('vers l USB-C', 'USB-C'), ('vers la gauche', 'gauche')):
-        lot = [(dx, dy) for _, c, dx, dy in gestes if mot in c]
+        lot = [(dx, dy) for _, c, dx, dy, _ in gestes if mot in c]
         if not lot:
             continue
         axe = 'x' if sum(abs(d[0]) for d in lot) >= sum(abs(d[1]) for d in lot) \
@@ -1532,7 +1546,8 @@ def cmd_t1(a):
               f" {signe}{haut:.2f} | etalement {max(vals)-min(vals):.3f} m"
               f" (maximum {T1_ECART})")
 
-    retours = [max(abs(dx), abs(dy)) for _, c, dx, dy in gestes if 'retour' in c]
+    retours = [max(abs(dx), abs(dy)) for _, c, dx, dy, _ in gestes
+               if 'retour' in c]
     if retours:
         ok = max(retours) <= a.distance * T1_BANDE[1]
         print(f"{'PASS' if ok else 'FAIL'}  retours : plus grand ecart"
@@ -1545,6 +1560,7 @@ def cmd_t1(a):
               ' firmware ne pousse rien au filtre dans ce cas')
         sq = sorted(int(e['squal']) for e in diag)
         sh = sorted(int(e['shutter']) for e in diag)
+        z = sorted(e['zrange'] for e in diag)
         print(f'      squal median {sq[len(sq)//2]}, shutter median'
               f' {sh[len(sh)//2]}, ToF {z[0]:.0f} a {z[-1]:.0f} mm')
         # 409.3 pixels per (metre travelled / metre of height), from
@@ -2413,8 +2429,8 @@ def main():
                    help='direction testee (defaut usb : 3 gestes, 6 frappes)')
     u.add_argument('--retours', action='store_true',
                    help='ajouter un retour apres chaque geste (double le test)')
-    u.add_argument('--repos', type=float, default=20.0,
-                   help='secondes de mesure a l arret (defaut 20)')
+    u.add_argument('--repos', type=float, default=5.0,
+                   help='secondes de mesure a l arret (defaut 5)')
     u.add_argument('--note', default='', help='champ libre repris dans run.txt')
     u.set_defaults(fn=cmd_t1)
 
