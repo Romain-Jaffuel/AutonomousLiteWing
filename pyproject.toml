@@ -7,6 +7,7 @@ dependencies = [
     "cflib",
     "litewing",
     "matplotlib==3.11.2",
+    "pygame>=2.6.1",
 ]
 
 [tool.uv.sources]

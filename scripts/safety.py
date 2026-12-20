@@ -21,6 +21,13 @@ CIBLE_DECELERATION = 20000  # keyboard deceleration stops here, then cut
 BAISSE_X = 0.2
 DUREE_BAISSE_X = 0.5
 
+# What a stick at full deflection asks for, when flying from the radio. Not
+# the same thing as TRIM_MAX, which cancels a drift: these are flown. Chosen
+# conservatively for a drone that has never been piloted by hand, and the
+# altitude stays on the rangefinder whatever the sticks do.
+ANGLE_MAX_PILOTE = 12.0
+LACET_MAX_PILOTE = 90.0
+
 # Constant tilt in degrees used to cancel a systematic drift. 1 degree is
 # 0.17 m/s2 of lateral acceleration, so a typo here would flip the drone.
 TRIM_MAX = 10.0
@@ -111,7 +118,7 @@ REGLAGES_VOL = {'stabilizer.estimator': '2', 'posCtlPid.thrustMin': '8000',
 # inherited from the complementary filter, and it never recovers. Measured
 # 2026-12-05, drone held still 20 s over a lit floor, link kept alive: 76.9 m
 # of drift in x and 46.9 m in y after the switch alone, 0.052 m and 0.054 m
-# with the reset below. A position that wrong steers takeoff into a wall.
+# with the reset below. Nothing steered by that position can hold a hover.
 DELAI_RESET_S = 0.3        # the firmware clears the filter on the 1 it reads
 CONVERGENCE_S = 2.0        # then it needs this long before x/y are stable
 
@@ -138,6 +145,20 @@ def appliquer_reglages(cf):
 # squal does not qualify the sensor either: the same session read 46 lying on
 # the floor, out of the sensor's focus range, and 32 in the air inside it.
 SQUAL_MINI = 30           # informative only, not a go/no-go
+
+# The VL53L1X reaches about 4 m. A reading sitting at the top of its type,
+# 65535, is not a distance: it is the sensor saying nothing, and squal does
+# the same at 255. On 2026-12-19 the module failed nine minutes after a
+# passing check and answered 65535 for an entire flight - the altitude loop
+# kept asking for 0.20 m with no feedback and the drone climbed into the
+# ceiling. Nothing was watching for it, so the height is now verified before
+# arming and on every supervisor pass.
+ZRANGE_MAX_MM = 4000
+SQUAL_SATURE = 255
+
+
+def hauteur_valide(zrange_mm):
+    return 0 < zrange_mm < ZRANGE_MAX_MM
 
 # The shutter is not a light meter here either, which was worth finding out:
 # measured 2026-12-18 it read 8191 in a dark room and 7952 under every lamp in
