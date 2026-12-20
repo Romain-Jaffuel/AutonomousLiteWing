@@ -63,6 +63,14 @@ class Source:
             if not self.cap.isOpened():
                 raise RuntimeError(f'source {source} illisible')
         self.taille = (largeur, hauteur)
+        # A recorded file has no pace of its own: read flat out and the whole
+        # clip is consumed before the first inference returns. Play it at its
+        # own rate and loop, so it stands in for a camera.
+        self.periode = 0.0
+        if self.cap is not None and not isinstance(src, int) \
+                and not str(src).startswith('http'):
+            f = self.cap.get(cv2.CAP_PROP_FPS)
+            self.periode = 1.0 / f if 1.0 < f < 240.0 else 1.0 / 30.0
         self.image, self.pleine, self.t, self.n, self.recues = None, None, 0.0, 0, 0
         self.verrou = threading.Lock()
         self.actif = True
@@ -141,10 +149,16 @@ class Source:
             return False, None
 
     def _lire(self):
+        echeance = time.perf_counter()
         while self.actif:
+            if self.periode:
+                echeance = max(echeance + self.periode, time.perf_counter())
+                time.sleep(max(0.0, echeance - time.perf_counter()))
             ok, img = self._serie_robuste() if self.serie else self.cap.read()
             t = time.perf_counter()
             if not ok:
+                if self.periode:                       # end of file: rewind
+                    self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                 time.sleep(0.01)
                 continue
             # Models work at the small size; the marker needs every pixel.

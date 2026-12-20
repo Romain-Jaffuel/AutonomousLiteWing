@@ -26,6 +26,20 @@ import safety
 
 logging.basicConfig(level=logging.ERROR)
 
+
+def _taire_socket_ferme(infos):
+    """The fork closes the socket under its own receive thread, which then
+    raises WinError 10038. It is harmless - the link is being torn down on
+    purpose - but the traceback prints from another thread, interleaved into
+    the results, and has made working output look like a crash. Only this
+    error, only from that thread: anything else still surfaces."""
+    if not (isinstance(infos.exc_value, OSError)
+            and getattr(infos.exc_value, 'winerror', None) == 10038):
+        threading.__excepthook__(infos)
+
+
+threading.excepthook = _taire_socket_ferme
+
 RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOSSIER_DATA = os.path.join(RACINE, 'data')
 DOSSIER_RUNS = os.path.join(DOSSIER_DATA, 'runs')
@@ -163,33 +177,21 @@ BLOCS = {
     'moteurs': (50, ['motor.m1', 'motor.m2', 'motor.m3', 'motor.m4',
                      'stabilizer.thrust']),
     # zrange is what the rangefinder measures, stateEstimate.z what the filter
-    # believes. The firmware scales optical flow by the estimated height to
-    # turn it into a velocity, so if z lags the real height every lateral
-    # motion is underestimated by that ratio - the suspect for 0.15 m of
-    # estimate against 1.5 m of travel on 2026-12-06. Logging both side by
-    # side is what settles it.
-    # yaw and batteryLevel are here for the HUD, not for the analysis: with
-    # them the flight blocks carry everything vision.py needs, so vol can feed
-    # the same JSON as telemetrie without opening a second set of blocks. 25
-    # bytes of the 26 a CRTP packet holds.
+    # believes: the firmware scales flow by the estimated height, so a lagging
+    # z underestimates every lateral motion by that ratio. yaw and
+    # batteryLevel are for the HUD, so vol can feed the same JSON as
+    # telemetrie without a second set of blocks. 25 of the 26 bytes a CRTP
+    # packet holds.
     'etat': (100, ['pm.vbat', 'stabilizer.roll', 'stabilizer.pitch',
                    'range.zrange', 'stateEstimate.z', 'stabilizer.yaw',
                    'pm.batteryLevel']),
-    # 20 ms, not 100: the firmware reads the sensor near 100 Hz, so a 10 Hz log
-    # samples about one frame in ten and integrating it undercounts the travel
-    # by the same factor. vx and vy are what the filter believes the drone is
-    # doing, and on 2026-12-06 the estimate moved 0.1 m while the drone moved
-    # 1.5 m, so the fault sits between the sensor and the filter. motion.std
-    # is dropped: it read a constant 6.97 all evening, and the block has to
-    # stay under the 26 bytes a CRTP packet carries.
-    # kalman.inFlight gates the optical-flow update in this firmware: if it
-    # stays 0 the flow never corrects the filter, which would explain an
-    # estimate that moved 0.15 m while the drone moved 1.5 m. Measuring it at
-    # rest proves nothing, since the sensor is out of focus on the ground.
-    # motion.std is the weight the filter gives the flow: if it is inflated,
-    # the measurement is present and ignored, which looks exactly like a dead
-    # sensor from the outside. outlierCount and inFlight come out to make room
-    # - the first never left 0 or 1, the second was confirmed to reach 1.
+    # 20 ms, not 100: the driver overwrites motion.deltaX/Y every 5 ms, so a
+    # slower log samples a fraction of the stream and summing it undercounts
+    # the travel by that factor. vx and vy are what the filter believes, which
+    # is what a flow figure has to be read against. motion.std is the weight
+    # the filter gives the flow: inflated, the measurement is present and
+    # ignored, which looks exactly like a dead sensor from outside. The block
+    # has to stay under the 26 bytes a CRTP packet carries.
     'flux': (20, ['motion.deltaX', 'motion.deltaY', 'motion.squal',
                   'motion.std', 'stateEstimate.x', 'stateEstimate.y',
                   'stateEstimate.vx', 'stateEstimate.vy']),
@@ -634,8 +636,8 @@ CHECK_BLOCS = {
     # shutter says whether the flow sensor can see: it is how wide it had to
     # open, and 8191 is the ceiling. maxRaw and minRaw are the image's own
     # statistics, and all of them at a frozen zero is what a hung PMW3901
-    # looks like - measured 2026-12-18, with shutter stuck at 900 and the
-    # motion register on 0x2B, which would otherwise read as good light.
+    # looks like, with shutter stuck at 900 and the motion register on 0x2B,
+    # which would otherwise read as good light.
     'capteurs': ['pm.vbat', 'range.zrange', 'motion.deltaX', 'motion.deltaY',
                  'motion.squal', 'motion.shutter', 'motion.maxRaw',
                  'motion.minRaw'],
@@ -647,10 +649,9 @@ def _collecte(cf, duree, sacs):
     """Wait while the log blocks fill, keeping the uplink alive.
 
     The firmware stops sending log data when nothing comes up the link for
-    about half a second. Measured 2026-12-05 at 100 ms: 9 packets out of 100
-    with a silent uplink, 99 out of 100 with setpoints at 20 Hz. Without this
-    every check read a handful of samples and called it a pass. Thrust is 0,
-    so nothing turns.
+    about half a second: 9 packets out of 100 arrive with a silent uplink, 99
+    out of 100 with setpoints at 20 Hz. Without this every check read a
+    handful of samples and called it a pass. Thrust is 0, so nothing turns.
     """
     fin = time.time() + duree
     while time.time() < fin:
@@ -722,9 +723,13 @@ def cmd_check(a):
         # 19 cm over the same cardboard and 21 at 58-129 cm, and the estimate
         # only holds close in. Asking for movement without a height produced
         # checks that failed on estime for the wrong reason.
-        print(f'>>> Leve le drone a 20-30 cm au-dessus du carton et deplace-le'
-              f' a la main {a.duree:.0f} s. Reste bas : plus haut le capteur'
-              ' perd la texture.')
+        # Amplitude, not just movement: a run held nearly still failed on flux
+        # and estime with squal at 90, a sensor seeing the surface perfectly.
+        print(f'>>> Tiens le drone a 20-30 cm au-dessus du carton et'
+              f' fais-le glisser a plat, large, de gauche a droite pendant'
+              f' {a.duree:.0f} s - au moins une longueur de bras aller-retour.'
+              ' Garde la meme hauteur : monter et descendre ne produit pas de'
+              ' flux, et plus haut le capteur perd la texture.')
         _collecte(cf, a.duree, sacs)
         if getattr(a, 'leds', False):
             leds_module(cf)
@@ -776,10 +781,19 @@ def cmd_check(a):
         r.append(('PASS', 'hauteur', f'{min(h):.0f} a {max(h):.0f} mm'))
 
     d = sum(abs(e['motion.deltaX']) + abs(e['motion.deltaY']) for e in bouge)
-    r.append(('PASS', 'flux', f'{d:.0f} unites pendant le mouvement')
-             if d >= safety.FLUX_MINI else
-             ('FAIL', 'flux', f'{d:.0f} unites seulement, minimum'
-              f' {safety.FLUX_MINI} : capteur muet ou sol sans texture'))
+    if d >= safety.FLUX_MINI:
+        r.append(('PASS', 'flux', f'{d:.0f} unites pendant le mouvement'))
+    else:
+        # With squal high the sensor sees the surface perfectly, so little
+        # flow means the drone barely moved. Blaming the sensor there sent
+        # the operator looking for a fault that was not his.
+        vus = sorted(e['motion.squal'] for e in cap)
+        voit = bool(vus) and vus[len(vus) // 2] >= safety.SQUAL_MINI
+        r.append(('FAIL', 'flux', f'{d:.0f} unites seulement, minimum'
+                  f' {safety.FLUX_MINI} : '
+                  + ('le drone a trop peu bouge (squal bon), recommence en le'
+                     ' faisant glisser plus large' if voit
+                     else 'capteur muet ou sol sans texture')))
 
     # There is deliberately no frozen-sensor verdict here: a healthy PMW3901
     # held exact zeros for 2.8 s while being moved by hand, so no threshold on
@@ -816,9 +830,9 @@ def cmd_check(a):
         r.append(('PASS', 'capteur', 'le capteur repond'))
 
     # Reported, never a verdict. The shutter looked like a light meter - the
-    # adaptive noise is fitted on it - but measured 2026-12-18 it read 8191 in
-    # a dark room and 7952 under every lamp in the house plus a phone flash on
-    # the surface. Near the ceiling is simply where it sits on this sensor, so
+    # adaptive noise is fitted on it - but it reads near its ceiling in a dark
+    # room and under every lamp in the house plus a phone flash on the
+    # surface alike. Near the ceiling is where it sits on this sensor, so
     # a threshold here would fail every flight for nothing. It is still worth
     # printing: it is what the firmware turns into the flow's noise.
     sh = sorted(e['motion.shutter'] for e in cap if e['motion.shutter'] > 0)
@@ -917,7 +931,7 @@ def planer(cf, a, etat):
     and pitch from us, so no flow-derived velocity reaches the attitude
     command. The drone drifts sideways, which ramp already showed is
     survivable; what it cannot do is the mixer oscillation that saturated two
-    motors in 0.65 s on 2026-12-06. The firmware converts flow to velocity by
+    motors in 0.65 s. The firmware converts flow to velocity by
     multiplying by height, and at takeoff the ToF reads a few millimetres, so
     that conversion is degenerate exactly when the position loop needs it.
     """
@@ -925,10 +939,10 @@ def planer(cf, a, etat):
         cf.commander.send_zdistance_setpoint(a.trim_roll, a.trim_pitch, 0, z)
 
     # The target goes out at once. zdistance is an absolute altitude command,
-    # so ramping it from 0 asks the firmware to stay on the ground: on
-    # 2026-12-06 the drone sat at 7-14 mm for a whole second, slid about a
-    # metre, and the flow sensor saw none of it because it cannot focus below
-    # about 80 mm. The firmware's own altitude controller shapes the climb.
+    # so ramping it from 0 asks the firmware to stay on the ground: the drone
+    # sat at a few millimetres for a whole second and slid about a metre,
+    # unseen, the sensor being out of focus below 80 mm. The firmware's own
+    # altitude controller shapes the climb.
     debut = time.time()
     while time.time() - debut < safety.DECOLLAGE_S + a.duree:
         if etat['motif']:
@@ -944,6 +958,34 @@ def planer(cf, a, etat):
     for _ in range(5):
         cf.commander.send_setpoint(0, 0, 0, 0)
         time.sleep(safety.PAS_SETPOINT)
+
+
+def _armer_garde(cf, enr, etat):
+    """Reset the estimate at liftoff, then arm the drift guard behind it.
+
+    On the ground the flow sensor sits below its focus range, so nothing
+    corrects the filter and it integrates accelerometer bias unchecked:
+    measured twice, the drone left the floor carrying several
+    metres of error and close to 3 m/s of velocity that did not exist. The
+    guard then fired within a second of every takeoff, on a number that was
+    already false. Resetting here starts both at zero, with the sensor finally
+    in range. Off the supervisor's thread, so its 50 ms period holds; safe in
+    this mode only, where nothing flies on the position.
+
+    Not a call to reinitialiser_estimateur because the two halves are needed
+    apart: the origin is taken as soon as the filter is cleared, so a flight
+    too short to arm the guard still yields a comparison - and short is the
+    only flight that fits the room.
+    """
+    try:
+        cf.param.set_value('kalman.resetEstimation', '1')
+        time.sleep(safety.DELAI_RESET_S)
+        cf.param.set_value('kalman.resetEstimation', '0')
+    except Exception:
+        return                      # guard stays disarmed, flight carries on
+    etat['origine'] = enr.derive
+    time.sleep(safety.CONVERGENCE_S)
+    etat['garde_armee'] = True
 
 
 def cmd_vol(a):
@@ -1003,7 +1045,7 @@ def cmd_vol(a):
             time.sleep(1)
 
     etat = {'motif': None, 'fini': False, 'cible_mm': 0, 'decolle': False,
-            'origine': (0.0, 0.0)}
+            'origine': None, 'garde_armee': False}
 
     def voler(drone):
         try:
@@ -1087,10 +1129,18 @@ def cmd_vol(a):
                   f' {safety.VBAT_REPOS_MINI} V : recharge avant de voler')
             return 1
 
-        # The altitude loop flies on this reading. On 2026-12-19 the module
-        # answered 65535 for a whole flight, nine minutes after a passing
-        # check, and the drone climbed into the ceiling because nothing here
-        # ever looked at it.
+        # The altitude loop flies on this reading, and the module once
+        # answered 65535 for a whole flight while nothing here looked at it.
+        # Wait for a sample rather than assume one: read too early the block
+        # gives its default, 0, indistinguishable from a real reading.
+        limite = time.time() + safety.ATTENTE_FLUX_S
+        while 'etat' not in enr.derniere and time.time() < limite:
+            time.sleep(0.05)
+        if 'etat' not in enr.derniere:
+            print(f'[STOP] aucune mesure d etat apres'
+                  f' {safety.ATTENTE_FLUX_S:.0f} s : ni hauteur ni assiette'
+                  ' surveillees, vol annule')
+            return 1
         zr = enr.valeur('etat', 'range.zrange')
         if not safety.hauteur_valide(zr):
             print(f'[STOP] telemetre a {zr:.0f} mm : ce n est pas une mesure,'
@@ -1099,16 +1149,20 @@ def cmd_vol(a):
             return 1
 
         plafond = min(a.hauteur + safety.MARGE_HAUTEUR_M, safety.HAUTEUR_MAX_M)
-        print(f'Gardes : derive {safety.DERIVE_VOL_M} m, assiette'
-              f' {safety.ASSIETTE_MAX_DEG:.0f} deg, plafond {plafond:.2f} m,'
-              f' batterie {safety.VBAT_PLANCHER} V')
+        stab = safety.DELAI_RESET_S + safety.CONVERGENCE_S
+        print(f'Gardes : assiette {safety.ASSIETTE_MAX_DEG:.0f} deg, plafond'
+              f' {plafond:.2f} m, batterie {safety.VBAT_PLANCHER} V, hauteur'
+              ' mesuree')
+        print(f'Derive {safety.DERIVE_VOL_M} m : armee {stab:.1f} s apres le'
+              ' decollage, le temps que la position se reinitialise en l air.'
+              + ('' if a.duree > stab else ' Vol trop court, elle ne'
+                 ' s armera pas.'))
 
         periodes = []          # the supervisor's real rate, measured not assumed
         drone.arm()
-        # Last thing before the trajectory starts: on the ground the estimate
-        # diverges at metres per second, so every second between the reset and
-        # the takeoff is drift the guards would read as a runaway.
-        safety.reinitialiser_estimateur(cf)
+        # No reset here any more: it is done at liftoff instead, by
+        # _armer_garde. Resetting now only added seconds of ground time, and
+        # the ground is where the estimate goes wrong.
         fil = threading.Thread(target=voler, args=(drone,), daemon=True)
         debut = time.time()
         fil.start()
@@ -1127,12 +1181,8 @@ def cmd_vol(a):
                 en_vol = h > safety.HAUTEUR_VOL_M
                 if en_vol and not etat['decolle']:
                     etat['decolle'] = True
-                    # Drift is measured from where the drone actually left the
-                    # ground. Between the reset and that moment it sits below
-                    # the flow sensor's focus range and the estimate wanders:
-                    # measured 2026-12-06, 0.26 m of error already banked at
-                    # liftoff, enough to trip the guard on its own.
-                    etat['origine'] = (x, y)
+                    threading.Thread(target=_armer_garde,
+                                     args=(cf, enr, etat), daemon=True).start()
                 # Still on the floor after the climb should be over means the
                 # drone is sliding, and the flow sensor cannot see it do that:
                 # it is out of focus below 80 mm, so no guard would catch the
@@ -1154,7 +1204,7 @@ def cmd_vol(a):
                 elif muet > safety.SILENCE_FLUX_S:
                     etat['motif'] = (f'flux muet depuis {muet:.1f} s :'
                                      ' garde de derive aveugle')
-                elif en_vol and safety.derive_excessive(
+                elif etat['garde_armee'] and safety.derive_excessive(
                         x - etat['origine'][0], y - etat['origine'][1]):
                     dx = x - etat['origine'][0]
                     dy = y - etat['origine'][1]
@@ -1199,22 +1249,28 @@ def cmd_vol(a):
             code = 1
         fil.join(timeout=3.0)
         if periodes:
-            # Measured 2026-12-06: read_sensors reads a cache and costs
-            # nothing, so this loop holds 20 Hz. The guards still react on the
-            # 100 ms log blocks, so the real worst case is about 150 ms.
+            # read_sensors reads a cache and costs nothing, so this
+            # loop holds 20 Hz; the guards react on the 100 ms log blocks, so
+            # the real worst case is about 150 ms.
             tri = sorted(periodes)
             print(f'Superviseur : periode mediane {tri[len(tri)//2]*1000:.0f} ms,'
                   f' pire {tri[-1]*1000:.0f} ms, {len(periodes)} tours')
         # The one number a ground-truth comparison needs: mark where the drone
         # started, measure where it landed, and read this. No camera and no
         # grid, which is what the operator actually has.
-        if etat['decolle']:
+        if etat['origine'] is not None:
             dx = enr.derive[0] - etat['origine'][0]
             dy = enr.derive[1] - etat['origine'][1]
             print(f'Deplacement estime depuis le decollage : {dx*100:+.0f} cm'
                   f' vers l USB-C, {dy*100:+.0f} cm vers la gauche'
                   f'  ({math.hypot(dx, dy)*100:.0f} cm en tout)')
             print('  -> mesure le vrai deplacement a la regle et compare.')
+            if not etat['garde_armee']:
+                print(f'  (vol plus court que les'
+                      f' {safety.CONVERGENCE_S:.0f} s de convergence du'
+                      ' filtre : chiffre indicatif, pas un verdict)')
+        elif etat['decolle']:
+            print('Coupe avant la reinitialisation en vol : rien a comparer.')
         else:
             print('Le drone n a pas quitte le sol : rien a comparer.')
         if enr is not None:
@@ -1602,7 +1658,7 @@ def cmd_radio(a):
     Nothing here reads the flow sensor, so nothing here requires one - the
     pilot is the position loop. That matters because the flow sensor can be
     dead while the drone is otherwise perfectly flyable, which is exactly the
-    state it was in on 2026-12-19. What this mode does need is checked on the
+    state it has been in twice. What this mode does need is checked on the
     spot rather than inherited from a general pre-flight: a real height
     reading, a live attitude, and a pack above its resting floor.
 
@@ -1960,8 +2016,8 @@ def cmd_helices(a):
               f"{'' if ok else '   <- trop'}")
     # High variance is the fault, not low: this is a propeller balance test,
     # and the firmware fails a motor whose vibration exceeds its threshold.
-    # Measured 2026-12-06: 0.1 on two motors against 3.1 and 3.3 on the other
-    # two, which were also the pair that oscillated to saturation in flight.
+    # Measured 0.1 on two motors against 3.1 and 3.3 on the other two, which
+    # were also the pair that oscillated to saturation in flight.
     moy = [(x + y) / 2 for x, y in zip(vx, vy)]
     if max(moy) > 0:
         pire = max(range(4), key=lambda i: moy[i])

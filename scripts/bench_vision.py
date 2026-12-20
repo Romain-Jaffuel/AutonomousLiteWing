@@ -11,7 +11,7 @@ are therefore reported per slice, not as a single average.
 
     uv venv .venv-vision --python 3.11
     uv pip install --python .venv-vision --index-url https://download.pytorch.org/whl/cpu torch torchvision
-    uv pip install --python .venv-vision ultralytics openvino truststore
+    uv pip install --python .venv-vision ultralytics openvino truststore rerun-sdk
     .venv-vision/Scripts/python.exe scripts/bench_vision.py
 
     --duree 180        seconds, one flight (default)
