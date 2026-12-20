@@ -799,7 +799,11 @@ def cmd_check(a):
     h = [e['range.zrange'] for e in cap if e['range.zrange'] > 0]
     hauteur_ok = False
     if not h:
-        r.append(('FAIL', 'hauteur', 'zrange nul, module absent ?'))
+        # 0 mm is also what the chip reads below its minimum range, so a drone
+        # left flat on the floor reads zero with a sound sensor.
+        r.append(('FAIL', 'hauteur', 'zrange a 0 sur tout le run : soit le'
+                  ' drone est reste au sol, soit le VL53L1X ne mesure plus.'
+                  ' Le journal de demarrage tranche'))
     elif not safety.hauteur_valide(max(h)):
         # 65535 is the firmware storing the API's -1 in an unsigned field. On
         # its own that means the chip answers and sees nothing, so a window or
