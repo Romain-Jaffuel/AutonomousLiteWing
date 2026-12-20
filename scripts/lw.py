@@ -1984,7 +1984,7 @@ def cmd_radio(a):
     print('Pret. Monte le manche pour decoller, toute touche fait descendre,'
           ' Ctrl+C coupe.', flush=True)
 
-    motif, decolle, origine = None, False, (0.0, 0.0)
+    motif, decolle, origine = None, False, [None]
     safety.mode_direct_tty()
     debut = time.time()
     try:
@@ -2027,7 +2027,23 @@ def cmd_radio(a):
             vbat = enr.valeur('etat', 'pm.vbat')
             h = enr.valeur('etat', 'range.zrange') / 1000.0
             if h > safety.HAUTEUR_VOL_M and not decolle:
-                decolle, origine = True, enr.derive
+                decolle = True
+                # The estimate is cleared in the air, as vol does it. On the
+                # ground the flow sensor is out of focus, nothing corrects the
+                # filter, and it lifts off carrying metres of error and a
+                # velocity that never existed - subtracting an origin removes
+                # the offset but not that velocity, which keeps integrating.
+                # On its own thread: the reset takes 0.3 s and the firmware
+                # cuts the motors after 0.5 s without a setpoint.
+                def _origine():
+                    try:
+                        cf.param.set_value('kalman.resetEstimation', '1')
+                        time.sleep(safety.DELAI_RESET_S)
+                        cf.param.set_value('kalman.resetEstimation', '0')
+                    except Exception:
+                        return
+                    origine[0] = enr.derive
+                threading.Thread(target=_origine, daemon=True).start()
             r, p = enr.assiette
             if a.mode == 'hauteur' and not safety.hauteur_valide(h * 1000,
                                                                  True):
@@ -2058,11 +2074,16 @@ def cmd_radio(a):
                 time.sleep(safety.PAS_SETPOINT)
     except Exception as e:
         print(f'[ERREUR] descente impossible ({e})')
-    if decolle:
-        dx, dy = enr.derive[0] - origine[0], enr.derive[1] - origine[1]
-        print(f'Deplacement estime depuis le decollage : {dx*100:+.0f} cm vers'
-              f' l USB-C, {dy*100:+.0f} cm vers la gauche'
-              f'  ({math.hypot(dx, dy)*100:.0f} cm en tout)')
+    if origine[0] is not None:
+        dx = enr.derive[0] - origine[0][0]
+        dy = enr.derive[1] - origine[0][1]
+        print(f'Estimation brute du firmware : {dx*100:+.0f} cm vers l USB-C,'
+              f' {dy*100:+.0f} cm vers la gauche')
+        print(f'Donc deplacement attendu, signe inverse applique :'
+              f' {-dx*100:+.0f} cm vers l USB-C, {-dy*100:+.0f} cm vers la'
+              f' gauche  ({math.hypot(dx, dy)*100:.0f} cm en tout)')
+    elif decolle:
+        print('Coupe avant la reinitialisation en vol : rien a comparer.')
     enr.arreter()
     try:
         cf.close_link()
