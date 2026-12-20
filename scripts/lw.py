@@ -784,18 +784,32 @@ def cmd_check(a):
                   f'{safety.VBAT_COMPARABLE}, minimum'
                   f' {safety.VBAT_REPOS_MINI})'))
 
+    def _med(cle):
+        s = sorted(e[cle] for e in cap)
+        return s[len(s) // 2] if s else 0
+
+    med = _med('motion.squal')
+    med_sh = _med('motion.shutter')
+    # squal and shutter come over SPI, zrange over I2C. All-ones on the two
+    # buses at once is not two optical faults: it is the module no longer
+    # answering, and the 3V3 and the ground are all the two sensors share.
+    sature = med >= safety.SQUAL_SATURE or med_sh > safety.SHUTTER_PLAFOND
+
     # Height must not merely exist, it must move when the drone is lifted.
     h = [e['range.zrange'] for e in cap if e['range.zrange'] > 0]
     hauteur_ok = False
     if not h:
         r.append(('FAIL', 'hauteur', 'zrange nul, module absent ?'))
     elif not safety.hauteur_valide(max(h)):
-        # 65535 is the firmware storing the API's -1, "no valid target", in an
-        # unsigned field: the chip is answering on I2C and seeing nothing. So
-        # it points at the window or at what the sensor faces, not at wiring.
-        r.append(('FAIL', 'hauteur', f'{max(h):.0f} mm : le VL53L1X repond'
-                  ' mais ne voit aucune cible. Fenetre obstruee, module mal'
-                  ' assis, ou surface absorbante'))
+        # 65535 is the firmware storing the API's -1 in an unsigned field. On
+        # its own that means the chip answers and sees nothing, so a window or
+        # a surface. With the flow sensor saturated at the same moment it
+        # means neither sensor is answering at all.
+        r.append(('FAIL', 'hauteur', f'{max(h):.0f} mm : '
+                  + ('le module ne repond plus, flux sature en meme temps :'
+                     ' reprends son assise et son alimentation' if sature
+                     else 'le VL53L1X repond mais ne voit aucune cible.'
+                     ' Fenetre obstruee ou surface absorbante')))
     elif max(h) - min(h) <= 0:
         r.append(('FAIL', 'hauteur', f'fige a {h[0]:.0f} mm, ne suit pas le mouvement'))
     else:
@@ -809,8 +823,7 @@ def cmd_check(a):
         # With squal high the sensor sees the surface perfectly, so little
         # flow means the drone barely moved. Blaming the sensor there sent
         # the operator looking for a fault that was not his.
-        vus = sorted(e['motion.squal'] for e in cap)
-        voit = bool(vus) and vus[len(vus) // 2] >= safety.SQUAL_MINI
+        voit = safety.SQUAL_MINI <= med < safety.SQUAL_SATURE
         r.append(('FAIL', 'flux', f'{d:.0f} unites seulement, minimum'
                   f' {safety.FLUX_MINI} : '
                   + ('le drone a trop peu bouge (squal bon), recommence en le'
@@ -820,13 +833,14 @@ def cmd_check(a):
     # There is deliberately no frozen-sensor verdict here: a healthy PMW3901
     # held exact zeros for 2.8 s while being moved by hand, so no threshold on
     # consecutive zeros separates a frozen sensor from a working one.
-    sq = sorted(e['motion.squal'] for e in cap)
-    med = sq[len(sq) // 2] if sq else 0
-    if not sq:
+    if not cap:
         r.append(('FAIL', 'squal', 'aucune lecture'))
+    elif med >= safety.SQUAL_SATURE:
+        r.append(('FAIL', 'squal', f'median {med:.0f} : la valeur maximale du'
+                  ' type, pas une qualite d image'))
     else:
-        # Informative, never a FAIL: measured higher on the floor out of the
-        # sensor's range than in the air inside it, so it does not decide.
+        # Informative, never a FAIL between those two ends: measured higher on
+        # the floor out of the sensor's range than in the air inside it.
         etat_sq = 'PASS' if med >= safety.SQUAL_MINI else 'WARN'
         r.append((etat_sq, 'squal', f'median {med:.0f} (indicatif,'
                   f' repere {safety.SQUAL_MINI})'))
@@ -835,10 +849,6 @@ def cmd_check(a):
     # the ToF keeps replying, and only a power cycle brings it back. Asked of
     # squal alone this would also fire on a sensor that simply sees nothing,
     # so all three have to be flat at once.
-    def _med(cle):
-        s = sorted(e[cle] for e in cap)
-        return s[len(s) // 2] if s else 0
-
     bloque = all(_med(k) == 0 for k in ('motion.squal', 'motion.maxRaw',
                                         'motion.minRaw'))
     if not detecte:
@@ -848,6 +858,10 @@ def cmd_check(a):
     elif bloque:
         r.append(('FAIL', 'capteur', 'statistiques d image toutes a zero :'
                   ' PMW3901 bloque, coupe et rallume le drone'))
+    elif sature:
+        r.append(('FAIL', 'capteur', 'statistiques d image a la valeur'
+                  ' maximale du type : le bus ne transporte rien, le module ne'
+                  ' repond pas'))
     else:
         r.append(('PASS', 'capteur', 'le capteur repond'))
 
@@ -857,13 +871,14 @@ def cmd_check(a):
     # surface alike. Near the ceiling is where it sits on this sensor, so
     # a threshold here would fail every flight for nothing. It is still worth
     # printing: it is what the firmware turns into the flow's noise.
-    sh = sorted(e['motion.shutter'] for e in cap if e['motion.shutter'] > 0)
-    if bloque or not sh:
+    if bloque or not med_sh:
         r.append(('WARN', 'shutter', '--  (capteur muet, rien a conclure)'))
+    elif med_sh > safety.SHUTTER_PLAFOND:
+        r.append(('FAIL', 'shutter', f'median {med_sh:.0f}, au-dessus du'
+                  f' plafond {safety.SHUTTER_PLAFOND} du capteur'))
     else:
-        med_sh = sh[len(sh) // 2]
         r.append(('PASS', 'shutter', f'median {med_sh:.0f} (indicatif,'
-                  f' plafond 8191 ; bruit du flux ~'
+                  f' plafond {safety.SHUTTER_PLAFOND} ; bruit du flux ~'
                   f'{0.0007984 * med_sh + 0.4335:.1f})'))
 
     # x and y only. This used to take the maximum over every key of the block,

@@ -107,6 +107,13 @@ def appliquer_reglages(cf):
 # sits near its ceiling in the dark and under every lamp in the house alike.
 SQUAL_MINI = 30           # informative only, not a go/no-go
 
+# Both module sensors sit behind their own bus, and both read all-ones when
+# nothing drives it: squal 255, shutter 65535, zrange 65535. Seen on the two
+# at once, that is not two optical faults - it is the module not answering,
+# and the shared 3V3 and ground are the only thing they have in common.
+SQUAL_SATURE = 255
+SHUTTER_PLAFOND = 8191     # the PMW3901's own ceiling; above it is not a value
+
 # The VL53L1X reaches about 4 m. A reading at the top of its type is not a
 # distance: it is the sensor saying nothing. The module once answered 65535
 # for an entire flight while the altitude loop kept asking for 0.20 m with no
