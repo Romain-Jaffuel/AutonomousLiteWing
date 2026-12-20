@@ -168,18 +168,30 @@ BLOCS = {
 
 
 class Enregistreur:
-    """Opens the log blocks and writes one run folder.
+    """Opens the log blocks and writes one run folder, row by row.
 
-    Shared by ramp and vol so both produce identical CSVs and analyse.py needs
-    no special case. `commande` is a callable because the two mean different
-    things by it: a thrust for ramp, a target height in mm for vol.
+    Shared by ramp, vol and t1 so they produce identical CSVs and analyse.py
+    needs no special case. `commande` is a callable because they mean
+    different things by it: a thrust for ramp, a target height in mm for vol.
+    `blocs` lets a diagnostic run log at its own period without touching the
+    flight blocks.
+
+    Rows reach the disk as they arrive. Everything used to be held in memory
+    until the end, so an abnormal exit lost the whole run.
     """
 
-    def __init__(self, cf, commande, mode):
+    def __init__(self, cf, commande, mode, blocs=None):
         self.cf, self.commande, self.mode = cf, commande, mode
-        self.recues = {nom: [] for nom in BLOCS}
+        self.blocs = BLOCS if blocs is None else blocs
         self.ouverts = []
         self.origine_ms = None
+        self.dossier = None
+        self.fichiers = {}
+        # Last row per block, and how many arrived. The ramp reads the voltage
+        # from the first; the second is how a diagnostic run shows what the
+        # link actually delivered instead of leaving it to be guessed after.
+        self.derniere = {}
+        self.compte = {nom: 0 for nom in self.blocs}
         # Last estimated position, read by vol's supervisor. It arrives in the
         # flux block and nowhere else, and nothing else sees a hover walk away.
         self.derive = (0.0, 0.0)
@@ -196,8 +208,15 @@ class Enregistreur:
         return (ms - self.origine_ms) / 1000.0
 
     def _recu(self, nom, variables, ms, data):
-        self.recues[nom].append([self._horodatage(ms), self.commande()]
-                                + [data.get(v, 0) for v in variables])
+        ligne = ([self._horodatage(ms), self.commande()]
+                 + [data.get(v, 0) for v in variables])
+        self.derniere[nom] = ligne
+        self.compte[nom] += 1
+        f = self.fichiers.get(nom)
+        if f is not None:
+            f.write(';'.join(f'{x:.3f}' if isinstance(x, float) else str(x)
+                             for x in ligne) + '\n')
+            f.flush()
         if 'stateEstimate.x' in data:
             self.derive = (data['stateEstimate.x'], data['stateEstimate.y'])
             self.recu_flux = True
@@ -209,7 +228,10 @@ class Enregistreur:
 
     def demarrer(self):
         from cflib.crazyflie.log import LogConfig
-        for nom, (periode, variables) in BLOCS.items():
+        self.dossier = os.path.join(
+            DOSSIER_RUNS, datetime.now().strftime('%Y-%m-%d_%H%M%S'))
+        os.makedirs(self.dossier, exist_ok=True)
+        for nom, (periode, variables) in self.blocs.items():
             try:
                 bloc = LogConfig(name=nom, period_in_ms=periode)
                 for v in variables:
@@ -218,11 +240,18 @@ class Enregistreur:
                     lambda ms, data, lc, nom=nom, variables=variables:
                     self._recu(nom, variables, ms, data))
                 self.cf.log.add_config(bloc)
+                f = open(os.path.join(self.dossier, f'{nom}.csv'), 'w',
+                         encoding='utf-8', newline='\n')
+                f.write(';'.join(['t_s', 'commande']
+                                 + [v.split('.')[-1] for v in variables]) + '\n')
+                f.flush()
+                self.fichiers[nom] = f
                 bloc.start()
                 self.ouverts.append(bloc)
             except Exception as e:
                 print(f'[AVERTISSEMENT] bloc {nom} indisponible : {e}')
-        print(f'Enregistrement : {len(self.ouverts)}/{len(BLOCS)} blocs')
+        print(f'Enregistrement : {len(self.ouverts)}/{len(self.blocs)} blocs'
+              f' -> {self.dossier}')
 
     def arreter(self):
         for b in self.ouverts:
@@ -231,30 +260,27 @@ class Enregistreur:
                 b.delete()
             except Exception:
                 pass
+        for f in self.fichiers.values():
+            try:
+                f.close()
+            except Exception:
+                pass
+        self.fichiers = {}
+
+    def attendu(self, duree):
+        """Rows each block should have delivered over `duree` seconds."""
+        return {nom: max(1, int(duree * 1000 / periode))
+                for nom, (periode, _) in self.blocs.items()}
 
     def ecrire(self, meta):
-        """One folder per run. The CSVs used to be overwritten at the root, so
-        only what was copied by hand survived."""
-        dossier = os.path.join(DOSSIER_RUNS,
-                               datetime.now().strftime('%Y-%m-%d_%H%M%S'))
-        os.makedirs(dossier, exist_ok=True)
-        for nom, (_, variables) in BLOCS.items():
-            if not self.recues[nom]:
-                continue
-            entete = ['t_s', 'commande'] + [v.split('.')[-1] for v in variables]
-            with open(os.path.join(dossier, f'{nom}.csv'), 'w',
-                      encoding='utf-8', newline='\n') as f:
-                f.write(';'.join(entete) + '\n')
-                for l in self.recues[nom]:
-                    f.write(';'.join(f'{x:.3f}' if isinstance(x, float) else str(x)
-                                     for x in l) + '\n')
-        with open(os.path.join(dossier, 'run.txt'), 'w',
+        """The CSVs are already on disk; this only adds the run description."""
+        with open(os.path.join(self.dossier, 'run.txt'), 'w',
                   encoding='utf-8', newline='\n') as f:
             f.write(f'mode      = {self.mode}\n')
             f.write(f'date      = {datetime.now().isoformat(timespec="seconds")}\n')
             for k, v in meta.items():
                 f.write(f'{k:9} = {v}\n')
-        return dossier
+        return self.dossier
 
 
 class Rampe:
@@ -322,10 +348,10 @@ class Rampe:
         """False below the floor. The caller brings the drone down; it must
         never cut, because a dead cut drops whatever is in the air. On the
         ground this stops the climb before it lifts, which is the point."""
-        lignes = self.enr.recues.get('etat') or []
-        if not lignes:
+        ligne = self.enr.derniere.get('etat')
+        if not ligne:
             return True
-        v = lignes[-1][2]                      # [t, commande, vbat, ...]
+        v = ligne[2]                           # [t, commande, vbat, ...]
         if v and v < safety.VBAT_PLANCHER:
             self.evenement = f'batterie {v:.2f} V sous le plancher'
             print(f'\n[STOP] batterie {v:.2f} V sous'
@@ -388,7 +414,7 @@ class Rampe:
         # Gate before any thrust: a pack already under the floor must not be
         # asked to lift. Needs one sample, hence the short wait.
         t0 = time.time()
-        while not self.enr.recues.get('etat') and time.time() - t0 < 2.0:
+        while 'etat' not in self.enr.derniere and time.time() - t0 < 2.0:
             time.sleep(0.05)
         if not self._batterie_ok():
             self.evenement = 'refus : batterie trop faible au depart'
@@ -563,8 +589,14 @@ def cmd_diff(a):
 # --- check ------------------------------------------------------------------
 # Two blocks: a CRTP block holds about 26 bytes, and these would not fit in one.
 CHECK_BLOCS = {
+    # shutter says whether the flow sensor can see: it is how wide it had to
+    # open, and 8191 is the ceiling. maxRaw and minRaw are the image's own
+    # statistics, and all of them at a frozen zero is what a hung PMW3901
+    # looks like - measured 2026-12-18, with shutter stuck at 900 and the
+    # motion register on 0x2B, which would otherwise read as good light.
     'capteurs': ['pm.vbat', 'range.zrange', 'motion.deltaX', 'motion.deltaY',
-                 'motion.squal'],
+                 'motion.squal', 'motion.shutter', 'motion.maxRaw',
+                 'motion.minRaw'],
     'estime': ['stateEstimate.x', 'stateEstimate.y', 'stateEstimate.z'],
 }
 
@@ -713,6 +745,36 @@ def cmd_check(a):
         r.append((etat_sq, 'squal', f'median {med:.0f} (indicatif,'
                   f' repere {safety.SQUAL_MINI})'))
 
+    # A hung PMW3901 answers with every image statistic at a frozen zero while
+    # the ToF keeps replying, and only a power cycle brings it back. Asked of
+    # squal alone this would also fire on a sensor that simply sees nothing,
+    # so all three have to be flat at once.
+    def _med(cle):
+        s = sorted(e[cle] for e in cap)
+        return s[len(s) // 2] if s else 0
+
+    bloque = all(_med(k) == 0 for k in ('motion.squal', 'motion.maxRaw',
+                                        'motion.minRaw'))
+    r.append(('FAIL', 'capteur', 'statistiques d image toutes a zero :'
+              ' PMW3901 bloque, coupe et rallume le drone')
+             if bloque else
+             ('PASS', 'capteur', 'le capteur repond'))
+
+    # Reported, never a verdict. The shutter looked like a light meter - the
+    # adaptive noise is fitted on it - but measured 2026-12-18 it read 8191 in
+    # a dark room and 7952 under every lamp in the house plus a phone flash on
+    # the surface. Near the ceiling is simply where it sits on this sensor, so
+    # a threshold here would fail every flight for nothing. It is still worth
+    # printing: it is what the firmware turns into the flow's noise.
+    sh = sorted(e['motion.shutter'] for e in cap if e['motion.shutter'] > 0)
+    if bloque or not sh:
+        r.append(('WARN', 'shutter', '--  (capteur muet, rien a conclure)'))
+    else:
+        med_sh = sh[len(sh) // 2]
+        r.append(('PASS', 'shutter', f'median {med_sh:.0f} (indicatif,'
+                  f' plafond 8191 ; bruit du flux ~'
+                  f'{0.0007984 * med_sh + 0.4335:.1f})'))
+
     if not est:
         r.append(('FAIL', 'estime', 'stateEstimate muet'))
     else:
@@ -820,7 +882,7 @@ def cmd_vol(a):
     NOT YET FLOWN. The library is blocking: takeoff() and hover() do not
     return until they are done, so the limits it does not enforce are policed
     from this thread while the flight runs in another. A violation never drops
-    the drone: it either lands or descends on thrust, and emergency_stop is
+    the drone: every stop descends on thrust, and emergency_stop is
     kept as the backstop for when the descent itself cannot be started.
 
     A thrust ceiling is deliberately absent: the library flies with
@@ -856,9 +918,15 @@ def cmd_vol(a):
           f' trim roll {a.trim_roll:+.2f} pitch {a.trim_pitch:+.2f}')
     if a.mode == 'assiette':
         print('Pas de tenue de position : il va deriver lateralement.')
-    print('/!\\ zone degagee. x = atterrissage rapide en'
-          f' {safety.DUREE_DESCENTE_S:.1f} s, Ctrl+C coupe tout,'
-          ' toute autre touche fait atterrir.')
+    # The drift guard reads the position estimate, and the estimate has never
+    # been checked against a measured displacement. Until t1 or a filmed
+    # flight settles that, it is not protection and must not be treated as it.
+    print('/!\\ la garde de derive n est PAS une protection tant que la'
+          ' position estimee n est pas validee.')
+    print('    protection reelle : duree courte, hauteur plafonnee, x sous le'
+          ' doigt, zone degagee, surface large.')
+    print('/!\\ zone degagee. Toute touche fait descendre en'
+          f' {safety.DUREE_DESCENTE_S:.1f} s, Ctrl+C coupe tout.')
     if not a.oui:
         for i in (5, 4, 3, 2, 1):
             print(f'  demarrage dans {i}')
@@ -873,7 +941,9 @@ def cmd_vol(a):
             if a.mode == 'position':
                 drone.takeoff(height=a.hauteur, duration=safety.DECOLLAGE_S)
                 drone.hover(a.duree)
-                drone.land()
+                # Not land(): it flies to a target taken from the position
+                # estimate, so a drone already travelling carries on.
+                descendre(drone, cf, enr.poussee)
             else:
                 planer(cf, a, etat)
         except Exception as e:
@@ -1014,30 +1084,18 @@ def cmd_vol(a):
         except KeyboardInterrupt:
             etat['motif'] = 'Ctrl+C'
         if etat['motif']:
-            # Nothing here drops the drone. land() is trusted only when the
-            # estimate it steers on is not itself the reason for stopping;
-            # every other case descends on thrust alone. Ctrl+C included: an
-            # operator pressing it wants the drone down, not broken.
-            # Ctrl+C is the panic key and cuts, by the operator's choice. x is
-            # a fast landing: thrust to 0 in DUREE_DESCENTE_S, level, steering
-            # on nothing, so a wrong estimate cannot lead it astray. The
-            # guards use that same descent. Anything unhurried lands.
+            # Two outcomes, no third. Ctrl+C is the panic key and cuts, by the
+            # operator's choice. Everything else descends on thrust: 0 in
+            # DUREE_DESCENTE_S, level, steering on nothing, so a wrong
+            # estimate cannot lead it astray. The library's land() is gone
+            # from the flight path entirely - it flies to a target computed
+            # from the position estimate, which is the thing under suspicion.
             coupe = etat['motif'] == 'Ctrl+C'
-            pose = etat['motif'] in ('touche', 'duree depassee')
             action = ('coupure immediate' if coupe else
-                      'atterrissage' if pose else
                       f'atterrissage rapide en {safety.DUREE_DESCENTE_S:.1f} s')
             print(f"\n[STOP] {etat['motif']} -> {action}")
             try:
-                if coupe:
-                    drone.emergency_stop()
-                elif pose:
-                    try:
-                        drone.land()
-                    except KeyboardInterrupt:
-                        print('[STOP] Ctrl+C pendant l atterrissage -> coupure')
-                        drone.emergency_stop()
-                elif not descendre(drone, cf, enr.poussee):
+                if coupe or not descendre(drone, cf, enr.poussee):
                     drone.emergency_stop()
             except Exception as e:
                 print(f'[ERREUR] descente impossible ({e}) -> coupure')
@@ -1066,6 +1124,188 @@ def cmd_vol(a):
         import analyse
         analyse.resumer(dossier)
     print('Termine.')
+    return code
+
+
+# --- t1 ---------------------------------------------------------------------
+# 10 ms, against the firmware's own 5 ms flow period: the driver overwrites
+# motion.deltaX/Y on every read, so a slower log samples a fraction of the
+# stream and summing it undercounts the travel by that factor. Earlier figures
+# were taken at 20 ms, one sample in four.
+#
+# motion.motion is the gate the driver applies before handing anything to the
+# filter: estimatorEnqueueFlow runs only when it reads 0xB0, and nothing had
+# ever measured it. shutter is what the adaptive noise is fitted on.
+BLOCS_T1 = {
+    'diag': (10, ['motion.deltaX', 'motion.deltaY', 'motion.motion',
+                  'motion.squal', 'motion.shutter', 'range.zrange',
+                  'stateEstimate.x', 'stateEstimate.y']),
+}
+
+MOTION_VALIDE = 0xB0        # flowdeck_v1v2.c: anything else is never enqueued
+
+# Tolerances for the gesture test. Proposed, not measured: a 0.50 m move
+# should read between 0.35 and 0.65 m, repetitions agree within 0.10 m, the
+# return lands within 0.10 m of the start, and a still drone drifts under
+# 0.10 m in 30 s.
+T1_BANDE = (0.70, 1.30)     # fraction of the commanded distance
+T1_ECART = 0.10             # m, between repetitions and on the return
+T1_REPOS = 0.10             # m, allowed drift while still
+
+
+def _attendre_touche(message):
+    """Poll the keyboard until a key is pressed. The uplink is held by the
+    caller's thread, so nothing here touches the link."""
+    print(message, flush=True)
+    while safety.lire_touche() is None:
+        time.sleep(0.05)
+
+
+def cmd_t1(a):
+    """Flow to position chain, motors off: the cheapest decisive measurement.
+
+    Moving the drone a measured distance by hand and reading what
+    stateEstimate does with it separates a real drift from a blind estimate.
+    Every gesture waits for a keypress rather than a timer, because a test
+    that starts while the operator is still reading the screen measures
+    nothing.
+
+    The filter is not identical on the ground: with quadIsFlying false the
+    prediction integrates the whole accelerometer instead of z alone, and the
+    attitude is pulled back towards level. The flow update itself is not gated
+    on that flag, so the chain under test is the real one, but this is not a
+    flight.
+    """
+    print('Aucun moteur ne tourne.')
+    print(f'Pose le drone sur un support rigide, 10-15 cm au-dessus d une'
+          f' surface texturee, et marque {a.distance*100:.0f} cm au sol.')
+
+    cf = connecter(attente_toc=3.0)
+    stop = threading.Event()
+
+    def tenir():
+        # The firmware stops sending log data after ~0.5 s of uplink silence.
+        while not stop.is_set():
+            try:
+                cf.commander.send_setpoint(0, 0, 0, 0)
+            except Exception:
+                pass
+            time.sleep(safety.PAS_SETPOINT)
+
+    threading.Thread(target=tenir, daemon=True).start()
+    safety.appliquer_reglages(cf)          # estimator 2 + reset + convergence
+    safety.mode_direct_tty()
+    enr = Enregistreur(cf, lambda: 0, 't1', blocs=BLOCS_T1)
+    enr.demarrer()
+    debut = time.time()
+    gestes, repos = [], None
+    try:
+        _attendre_touche(f'\n>>> Repos : laisse le drone immobile'
+                         f' {a.repos:.0f} s. Appuie pour demarrer.')
+        x0, y0 = enr.derive
+        t0 = time.time()
+        extremes = [x0, x0, y0, y0]
+        while time.time() - t0 < a.repos:
+            x, y = enr.derive
+            extremes = [min(extremes[0], x), max(extremes[1], x),
+                        min(extremes[2], y), max(extremes[3], y)]
+            time.sleep(0.05)
+        repos = (extremes[1] - extremes[0], extremes[3] - extremes[2])
+        print(f'    derive au repos : {repos[0]:.3f} m en x,'
+              f' {repos[1]:.3f} m en y')
+
+        consignes = [f'{a.distance*100:.0f} cm vers le port USB-C',
+                     'retour au point de depart',
+                     f'{a.distance*100:.0f} cm vers la gauche',
+                     'retour au point de depart']
+        total = a.repetitions * len(consignes)
+        n = 0
+        for rep in range(a.repetitions):
+            for consigne in consignes:
+                n += 1
+                _attendre_touche(f'\n>>> [{n}/{total}] {consigne}'
+                                 f'\n    Appuie quand le drone est en place et'
+                                 ' immobile.')
+                xa, ya = enr.derive
+                _attendre_touche('    Fais le geste, puis appuie a nouveau.')
+                xb, yb = enr.derive
+                gestes.append((rep + 1, consigne, xb - xa, yb - ya))
+                print(f'    dx {xb - xa:+.3f} m   dy {yb - ya:+.3f} m')
+    except KeyboardInterrupt:
+        print('\n[STOP] Ctrl+C')
+    finally:
+        stop.set()
+        safety.restaurer_tty()
+        enr.arreter()
+        try:
+            cf.close_link()
+        except Exception:
+            pass
+
+    duree = time.time() - debut
+    attendu = enr.attendu(duree)['diag']
+    recu = enr.compte['diag']
+    print(f"\n{'='*66}")
+    print(f'echantillons : {recu} recus sur {attendu} attendus en {duree:.0f} s'
+          f' ({100*recu/max(attendu,1):.0f} %)')
+    if repos:
+        etat = 'PASS' if max(repos) <= T1_REPOS else 'FAIL'
+        print(f'{etat}  repos : {repos[0]:.3f} m en x, {repos[1]:.3f} m en y'
+              f' (maximum {T1_REPOS})')
+    if not gestes:
+        print('FAIL  aucun geste enregistre')
+        return 1
+
+    print(f"\n{'geste':34} {'dx (m)':>9} {'dy (m)':>9}")
+    for rep, consigne, dx, dy in gestes:
+        print(f'  {rep} {consigne:30} {dx:+9.3f} {dy:+9.3f}')
+
+    code = 0
+    bas, haut = a.distance * T1_BANDE[0], a.distance * T1_BANDE[1]
+    for libelle, mot in (('vers l USB-C', 'USB-C'), ('vers la gauche', 'gauche')):
+        lot = [(dx, dy) for _, c, dx, dy in gestes if mot in c]
+        if not lot:
+            continue
+        axe = 'x' if sum(abs(d[0]) for d in lot) >= sum(abs(d[1]) for d in lot) \
+              else 'y'
+        vals = [d[0] if axe == 'x' else d[1] for d in lot]
+        med = sorted(vals)[len(vals) // 2]
+        signe = '+' if med > 0 else '-'
+        ok = bas <= abs(med) <= haut and (max(vals) - min(vals)) <= T1_ECART
+        code = code or (0 if ok else 1)
+        print(f"\n{'PASS' if ok else 'FAIL'}  {libelle} -> axe {axe}, signe"
+              f" {signe} | median {med:+.3f} m, attendu {signe}{bas:.2f} a"
+              f" {signe}{haut:.2f} | etalement {max(vals)-min(vals):.3f} m"
+              f" (maximum {T1_ECART})")
+
+    retours = [max(abs(dx), abs(dy)) for _, c, dx, dy in gestes if 'retour' in c]
+    if retours:
+        ok = max(retours) <= a.distance * T1_BANDE[1]
+        print(f"{'PASS' if ok else 'FAIL'}  retours : plus grand ecart"
+              f" {max(retours):.3f} m")
+
+    import analyse
+    diag = analyse.lire_csv(os.path.join(enr.dossier, 'diag.csv'))
+    if diag:
+        mauvais = sum(1 for e in diag if int(e['motion']) != MOTION_VALIDE)
+        print(f"\n{'PASS' if mauvais == 0 else 'WARN'}  motion : {mauvais} sur"
+              f" {len(diag)} echantillons hors 0x{MOTION_VALIDE:02X} ; le"
+              ' firmware ne pousse rien au filtre dans ce cas')
+        sq = sorted(int(e['squal']) for e in diag)
+        sh = sorted(int(e['shutter']) for e in diag)
+        z = sorted(e['zrange'] for e in diag)
+        print(f'      squal median {sq[len(sq)//2]}, shutter median'
+              f' {sh[len(sh)//2]}, ToF {z[0]:.0f} a {z[-1]:.0f} mm')
+        # 409.3 pixels per (metre travelled / metre of height), from
+        # kalman_core.c: Npix 30 over thetapix 4.2 degrees.
+        h = (z[len(z)//2]) / 1000.0
+        if h > 0:
+            print(f'      a {h*100:.0f} cm, {a.distance*100:.0f} cm devraient'
+                  f' donner ~{409.3*a.distance/h:.0f} pixels cumules')
+
+    enr.ecrire({'distance_m': a.distance, 'repetitions': a.repetitions,
+                'repos_s': a.repos, 'note': a.note})
+    print(f'\nRun -> {enr.dossier}')
     return code
 
 
@@ -1361,6 +1601,17 @@ def main():
     c.add_argument('--leds', action='store_true',
                    help='allumer les LED du module en fin de test (diagnostic)')
     c.set_defaults(fn=cmd_check)
+
+    u = sous.add_parser('t1', help='chaine flux -> position a la main,'
+                                   ' sans moteur')
+    u.add_argument('--distance', type=float, default=0.50,
+                   help='metres par geste (defaut 0.50)')
+    u.add_argument('--repetitions', type=int, default=3,
+                   help='repetitions par axe (defaut 3)')
+    u.add_argument('--repos', type=float, default=30.0,
+                   help='secondes de mesure a l arret (defaut 30)')
+    u.add_argument('--note', default='', help='champ libre repris dans run.txt')
+    u.set_defaults(fn=cmd_t1)
 
     t = sous.add_parser('telemetrie', help='mesures du module vers vision.py, sans moteur')
     t.add_argument('--port', type=int, default=PORT_TELEMETRIE)

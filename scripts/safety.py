@@ -83,16 +83,17 @@ POUSSEE_BASE = 38000
 # so the altitude controller was starting 16000 counts under hover and had to
 # integrate its way up - the 0.55 s the drone spent sliding on the floor,
 # blind, before leaving it.
-# motion.adaptive makes the firmware inflate the flow measurement's assumed
-# noise as squal falls. In flight squal read 23 against 94 for the same drone
-# held 19 cm over the same cardboard, and at 23 the inflated noise is large
-# enough that the filter stops using the flow at all: on 2026-12-06 the
-# estimate moved 0.06 m while the drone crossed about a metre, with the height
-# estimate already verified correct. Fixed noise instead, so the measurement
-# keeps a constant weight.
+# motion.adaptive is left alone, on the firmware's default. It fits the flow
+# measurement's noise to the sensor's shutter time, 0.0007984 * shutter +
+# 0.4335, and that is the sensor reporting how much light it is getting. Every
+# flight of 2026-12-06 logged std = 6.973, which inverts to shutter 8187
+# against a ceiling of 8191: the shutter was pinned wide open from start to
+# finish, in the air as on the ground. Forcing the noise to a fixed 2.0, as
+# was done briefly, tells the filter a light-starved measurement is three
+# times better than the firmware judges it. The fix is light on the surface,
+# not a smaller number here.
 REGLAGES_VOL = {'stabilizer.estimator': '2', 'posCtlPid.thrustMin': '8000',
-                'posCtlPid.thrustBase': str(POUSSEE_BASE),
-                'motion.adaptive': '0'}
+                'posCtlPid.thrustBase': str(POUSSEE_BASE)}
 
 
 # Switching stabilizer.estimator leaves the Kalman running on the state it
@@ -126,6 +127,12 @@ def appliquer_reglages(cf):
 # squal does not qualify the sensor either: the same session read 46 lying on
 # the floor, out of the sensor's focus range, and 32 in the air inside it.
 SQUAL_MINI = 30           # informative only, not a go/no-go
+
+# The shutter is not a light meter here either, which was worth finding out:
+# measured 2026-12-18 it read 8191 in a dark room and 7952 under every lamp in
+# the house with a phone flash on the surface. Near its ceiling is simply
+# where it sits on this sensor, so nothing gates on it. It is still logged,
+# because the firmware's adaptive flow noise is fitted on it.
 
 # Calibrated on 2026-12-05, same drone, same floor: a healthy sensor moved by
 # hand summed 438 units of deltaX over ten seconds, a frozen one summed 7.
