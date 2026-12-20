@@ -1984,7 +1984,7 @@ def cmd_radio(a):
     print('Pret. Monte le manche pour decoller, toute touche fait descendre,'
           ' Ctrl+C coupe.', flush=True)
 
-    motif, decolle, origine = None, False, [None]
+    motif, decolle, origine, t_bas = None, False, [None], None
     safety.mode_direct_tty()
     debut = time.time()
     try:
@@ -2006,7 +2006,12 @@ def cmd_radio(a):
             lacet = manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE
             monte = manche(carte, axes, 'monter')
             if a.mode == 'hauteur':
-                cf.commander.send_zdistance_setpoint(roulis, tangage, lacet,
+                # send_zdistance_setpoint packs pitch as is, send_setpoint
+                # packs -pitch. The same argument therefore means opposite
+                # directions in the two modes, so the stick commanded north in
+                # one and south in the other, and every correction made it
+                # worse. Negated here, once, rather than in the caller.
+                cf.commander.send_zdistance_setpoint(roulis, -tangage, lacet,
                                                      monte * a.hauteur)
             else:
                 # Thrust straight from the stick: no sensor is involved, so
@@ -2023,6 +2028,17 @@ def cmd_radio(a):
                     cf.commander.send_setpoint(0, 0, 0, 0)
                 else:
                     cf.commander.send_setpoint(roulis, tangage, lacet, pousse)
+
+            # In thrust mode the bottom of the throttle already cuts the
+            # motors. In height mode it only asks the firmware to hold 0 m,
+            # and the attitude loop keeps flying meanwhile, so there was no
+            # abort on the stick at all - only Ctrl+C, with both hands busy.
+            if a.mode == 'hauteur' and decolle:
+                bas = monte <= 0.02
+                t_bas = (t_bas or time.time()) if bas else None
+                if t_bas and time.time() - t_bas > 0.3:
+                    motif = 'gaz en bas'
+                    break
 
             vbat = enr.valeur('etat', 'pm.vbat')
             h = enr.valeur('etat', 'range.zrange') / 1000.0
