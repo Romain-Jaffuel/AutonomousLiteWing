@@ -1381,6 +1381,8 @@ BLOCS_T1 = {
 
 MOTION_VALIDE = 0xB0        # flowdeck_v1v2.c: anything else is never enqueued
 
+MANCHE_MINI = 0.05          # below this the throttle stick means motors off
+
 # Tolerances for the gesture test. Proposed, not measured: a 0.50 m move
 # should read between 0.35 and 0.65 m, repetitions agree within 0.10 m, the
 # return lands within 0.10 m of the start, and a still drone drifts under
@@ -1912,7 +1914,8 @@ def cmd_radio(a):
             a.mode = 'poussee'
     except Exception:
         pass
-    enr = Enregistreur(cf, lambda: 0, 'radio',
+    cmd = {'v': 0}          # what the sticks ask for, logged as commande
+    enr = Enregistreur(cf, lambda: cmd['v'], 'radio',
                        emetteur=Emetteur(PORT_TELEMETRIE,
                                          sum(1000 // p for p, _ in BLOCS.values())))
     enr.demarrer()
@@ -2009,14 +2012,24 @@ def cmd_radio(a):
             tangage = manche(carte, axes, 'pencher_avant') * safety.ANGLE_MAX_PILOTE
             lacet = manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE
             monte = manche(carte, axes, 'monter')
+            cmd['v'] = int(monte * (a.hauteur * 1000 if a.mode == 'hauteur'
+                                    else a.poussee))
             if a.mode == 'hauteur':
-                # send_zdistance_setpoint packs pitch as is, send_setpoint
-                # packs -pitch. The same argument therefore means opposite
-                # directions in the two modes, so the stick commanded north in
-                # one and south in the other, and every correction made it
-                # worse. Negated here, once, rather than in the caller.
-                cf.commander.send_zdistance_setpoint(roulis, -tangage, lacet,
-                                                     monte * a.hauteur)
+                # A zdistance of 0 does not mean "stay down": the firmware's
+                # altitude loop answered it by spinning all four motors to
+                # hover thrust with the stick at the bottom, and the drone
+                # left on its own with nobody commanding it. Below the floor
+                # nothing goes out but zeros, as the thrust mode already does.
+                #
+                # Pitch is negated because this call packs it as is while
+                # send_setpoint packs -pitch, so the same argument meant
+                # opposite directions in the two modes.
+                if monte < MANCHE_MINI:
+                    cf.commander.send_setpoint(0, 0, 0, 0)
+                else:
+                    cf.commander.send_zdistance_setpoint(roulis, -tangage,
+                                                         lacet,
+                                                         monte * a.hauteur)
             else:
                 # Thrust straight from the stick: no sensor is involved, so
                 # this flies with the module dead, and the altitude is
@@ -2038,7 +2051,7 @@ def cmd_radio(a):
             # and the attitude loop keeps flying meanwhile, so there was no
             # abort on the stick at all - only Ctrl+C, with both hands busy.
             if a.mode == 'hauteur' and decolle:
-                bas = monte <= 0.02
+                bas = monte < MANCHE_MINI
                 t_bas = (t_bas or time.time()) if bas else None
                 if t_bas and time.time() - t_bas > 0.3:
                     motif = 'gaz en bas'
