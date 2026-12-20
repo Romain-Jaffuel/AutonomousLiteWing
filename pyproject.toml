@@ -8,6 +8,7 @@ dependencies = [
     "litewing",
     "matplotlib==3.11.2",
     "pygame>=2.6.1",
+    "pyserial>=3.5",
 ]
 
 [tool.uv.sources]

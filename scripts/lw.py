@@ -50,30 +50,50 @@ def _age_dernier_check():
         return None
 
 
-def connecter(attente_toc=4.0):
-    """Open the link and wait for the TOCs. cflib is imported lazily so that
-    `voir` works without it."""
+def connecter(attente_toc=4.0, essais=4):
+    """Open the link and wait for the TOCs, retrying on its own.
+
+    The first attempt fails often on this fork, and telling the operator to
+    relaunch turned every command into two. The parameter table is also
+    checked here: when it has not arrived, the first param write blocks for a
+    minute inside cflib instead of failing.
+
+    cflib is imported lazily so that `voir` works without it.
+    """
     import cflib.crtp
     from cflib.crazyflie import Crazyflie
 
-    pret = threading.Event()
-    echec = []
-    cf = Crazyflie(rw_cache=os.path.join(RACINE, 'cache'))
-    cf.connected.add_callback(lambda uri: pret.set())
-    cf.connection_failed.add_callback(lambda uri, msg: echec.append(msg))
-
     cflib.crtp.init_drivers()
-    cf.open_link(safety.URI)
-    if not pret.wait(safety.TIMEOUT_CONNEXION):
+    dernier = ''
+    for essai in range(1, essais + 1):
+        pret = threading.Event()
+        echec = []
+        cf = Crazyflie(rw_cache=os.path.join(RACINE, 'cache'))
+        cf.connected.add_callback(lambda uri: pret.set())
+        cf.connection_failed.add_callback(lambda uri, msg: echec.append(msg))
+        try:
+            cf.open_link(safety.URI)
+        except Exception as e:
+            echec.append(str(e))
+        if pret.wait(safety.TIMEOUT_CONNEXION):
+            time.sleep(attente_toc)
+            if cf.param.is_updated:
+                if essai > 1:
+                    print(f'Connecte au {essai}e essai.')
+                return cf
+            dernier = 'table des parametres incomplete'
+        else:
+            dernier = echec[0] if echec else 'pas de reponse'
         try:
             cf.close_link()
         except Exception:
             pass
-        raise RuntimeError(echec[0] if echec else
-                           f'pas de connexion apres {safety.TIMEOUT_CONNEXION} s'
-                           ' (relancer une fois, le premier essai echoue parfois)')
-    time.sleep(attente_toc)
-    return cf
+        if essai < essais:
+            print(f'  essai {essai} : {dernier}, nouvel essai...', flush=True)
+            time.sleep(1.5)
+    raise RuntimeError(f'{essais} tentatives echouees ({dernier}).'
+                       ' Verifie que le drone est allume et que le PC est sur'
+                       ' son Wi-Fi.')
 
 
 # --- dump -------------------------------------------------------------------
@@ -1619,7 +1639,17 @@ def cmd_radio(a):
     print('    zone degagee, vol court, doigt sur Ctrl+C.')
 
     cf = connecter(attente_toc=3.0)
-    safety.appliquer_reglages(cf)
+    # Thrust mode uses none of these: they set the estimator and the altitude
+    # controller. Writing them waits on the parameter table, which hung for a
+    # minute when it had not finished downloading - for settings this mode
+    # never reads.
+    if a.mode == 'hauteur':
+        try:
+            safety.appliquer_reglages(cf)
+        except Exception as e:
+            print(f'[STOP] reglages de vol impossibles ({e})')
+            cf.close_link()
+            return 1
     # Without a rangefinder there is no altitude loop to hold anything: asking
     # the firmware to hold a height it cannot measure sends the thrust to the
     # ceiling. So the mode follows the hardware instead of the operator having
@@ -1717,10 +1747,19 @@ def cmd_radio(a):
                                                      monte * a.hauteur)
             else:
                 # Thrust straight from the stick: no sensor is involved, so
-                # this flies with the module dead. The altitude is entirely
-                # the pilot's.
-                cf.commander.send_setpoint(roulis, tangage, lacet,
-                                           safety.borner(monte * a.poussee))
+                # this flies with the module dead, and the altitude is
+                # entirely the pilot's.
+                #
+                # Below the useful floor nothing is sent at all. Sitting on
+                # the ground at part throttle lets the attitude integral wind
+                # up on an error it cannot correct, and the mixer ends up
+                # commanding one motor to zero - which looks exactly like a
+                # propeller that stopped by itself.
+                pousse = safety.borner(monte * a.poussee)
+                if pousse < safety.THRUST_MINI:
+                    cf.commander.send_setpoint(0, 0, 0, 0)
+                else:
+                    cf.commander.send_setpoint(roulis, tangage, lacet, pousse)
 
             vbat = enr.valeur('etat', 'pm.vbat')
             h = enr.valeur('etat', 'range.zrange') / 1000.0
@@ -1771,6 +1810,72 @@ def cmd_radio(a):
     import analyse
     analyse.resumer(dossier)
     return 1 if coupe else 0
+
+
+# --- console ----------------------------------------------------------------
+# The firmware's own boot log, over USB. None of it reaches the Wi-Fi link:
+# DEBUG_PRINT_ON_CONSOLE is commented out in debug_cf.h, so DEBUG_PRINTI and
+# friends go to ESP_LOG on the serial port and nowhere else - verified by
+# listening to the CRTP console for ten seconds and receiving nothing. This
+# is the only way to see which sensors the firmware found at startup.
+
+
+def cmd_console(a):
+    """Read the drone's USB serial output, which is where its boot log goes.
+
+    Plug the drone in and power it on while this runs: the sensor probes
+    happen once, at startup, and print whether each one answered.
+    """
+    import serial
+    import serial.tools.list_ports as lp
+
+    def candidats():
+        # The motherboard's own COM1 has no USB ids; the drone's does.
+        return [p for p in lp.comports() if p.vid is not None]
+
+    port = a.port
+    if port is None:
+        print('Branche le drone en USB (il peut rester eteint)...', flush=True)
+        fin = time.time() + a.attente
+        while time.time() < fin:
+            dispo = candidats()
+            if dispo:
+                port = dispo[0].device
+                print(f'  {port} : {dispo[0].description}')
+                break
+            time.sleep(0.5)
+    if port is None:
+        print(f'[ERREUR] aucun port USB apres {a.attente:.0f} s.')
+        print('  Ports vus : ' + (', '.join(f'{p.device} ({p.description})'
+                                            for p in lp.comports()) or 'aucun'))
+        return 1
+
+    print(f'Lecture de {port} a {a.vitesse} bauds pendant {a.duree:.0f} s.')
+    print('Allume ou redemarre le drone maintenant : le test des capteurs'
+          ' n a lieu qu au demarrage.\n')
+    lignes = []
+    try:
+        with serial.Serial(port, a.vitesse, timeout=0.5) as s:
+            fin = time.time() + a.duree
+            tampon = b''
+            while time.time() < fin:
+                tampon += s.read(4096)
+                while b'\n' in tampon:
+                    brute, tampon = tampon.split(b'\n', 1)
+                    l = brute.decode('utf-8', 'replace').rstrip('\r')
+                    lignes.append(l)
+                    print('  ' + l, flush=True)
+    except Exception as e:
+        print(f'[ERREUR] {port} : {e}')
+        return 1
+
+    interessant = [l for l in lignes
+                   if any(m in l for m in ('PMW3901', 'VL53', 'SPI', 'I2C',
+                                           'chip id', 'Motion', 'deck'))]
+    print(f'\n{len(lignes)} lignes. Ce qui concerne les capteurs :')
+    for l in interessant or ['  (rien)']:
+        print(f'  {l}')
+    return 0
 
 
 # --- helices ----------------------------------------------------------------
@@ -2140,6 +2245,16 @@ def main():
                    help='secondes maximum de vol (defaut 10)')
     rc.add_argument('--note', default='', help='champ libre repris dans run.txt')
     rc.set_defaults(fn=cmd_radio)
+
+    k = sous.add_parser('console',
+                        help='journal de demarrage du drone, par USB')
+    k.add_argument('--port', help='COMx (detecte sinon)')
+    k.add_argument('--vitesse', type=int, default=115200)
+    k.add_argument('--duree', type=float, default=25.0,
+                   help='secondes d ecoute (defaut 25)')
+    k.add_argument('--attente', type=float, default=30.0,
+                   help='secondes d attente du port USB (defaut 30)')
+    k.set_defaults(fn=cmd_console)
 
     t = sous.add_parser('telemetrie', help='mesures du module vers vision.py, sans moteur')
     t.add_argument('--port', type=int, default=PORT_TELEMETRIE)
