@@ -1567,7 +1567,12 @@ def cmd_t1(a):
 
     code = 0
     bas, haut = a.distance * T1_BANDE[0], a.distance * T1_BANDE[1]
-    for libelle, mot in (('vers l USB-C', 'USB-C'), ('vers la gauche', 'gauche')):
+    # The expected axis and sign are stated here, not read off the result. The
+    # verdict used to build its expected band around whichever sign came out,
+    # so it passed an inverted axis without a word - and the sign is the one
+    # thing this test exists to settle.
+    for libelle, mot, attendu in (('vers l USB-C', 'USB-C', 'x'),
+                                  ('vers la gauche', 'gauche', 'y')):
         lot = [(dx, dy) for _, c, dx, dy, _ in gestes if mot in c]
         if not lot:
             continue
@@ -1575,13 +1580,23 @@ def cmd_t1(a):
               else 'y'
         vals = [d[0] if axe == 'x' else d[1] for d in lot]
         med = sorted(vals)[len(vals) // 2]
-        signe = '+' if med > 0 else '-'
-        ok = bas <= abs(med) <= haut and (max(vals) - min(vals)) <= T1_ECART
-        code = code or (0 if ok else 1)
-        print(f"\n{'PASS' if ok else 'FAIL'}  {libelle} -> axe {axe}, signe"
-              f" {signe} | median {med:+.3f} m, attendu {signe}{bas:.2f} a"
-              f" {signe}{haut:.2f} | etalement {max(vals)-min(vals):.3f} m"
-              f" (maximum {T1_ECART})")
+        etale = max(vals) - min(vals)
+        griefs = []
+        if axe != attendu:
+            griefs.append(f'repond sur {axe} au lieu de {attendu}')
+        if med < 0:
+            griefs.append('SIGNE INVERSE : le filtre compte le deplacement a'
+                          ' l envers')
+        if not bas <= abs(med) <= haut:
+            griefs.append(f'amplitude hors de {bas:.2f} a {haut:.2f}')
+        if etale > T1_ECART:
+            griefs.append(f'etalement {etale:.3f} au-dela de {T1_ECART}')
+        code = code or (1 if griefs else 0)
+        print(f"\n{'FAIL' if griefs else 'PASS'}  {libelle} -> axe {axe}"
+              f" | median {med:+.3f} m pour {a.distance:+.2f} attendu"
+              f" | etalement {etale:.3f} m")
+        for g in griefs:
+            print(f'        {g}')
 
     retours = [max(abs(dx), abs(dy)) for _, c, dx, dy, _ in gestes
                if 'retour' in c]
