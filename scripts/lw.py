@@ -1518,14 +1518,17 @@ def cmd_t1(a):
 DOSSIER_CALIB = os.path.join(DOSSIER_DATA, 'calib')
 # Named by the gesture, not by the aerodynamic term: the operator is holding
 # a radio, not reading a flight manual.
-MANCHES = [('monter', 'le manche GAUCHE de bas en haut',
-            'monter et descendre'),
-           ('pencher_cote', 'le manche DROIT de gauche a droite',
-            'pencher a gauche et a droite'),
-           ('pencher_avant', 'le manche DROIT de bas en haut',
-            'pencher en avant et en arriere'),
-           ('tourner', 'le manche GAUCHE de gauche a droite',
-            'tourner sur place')]
+# The first direction moved is what fixes the sign, so each instruction says
+# which way to go first. Without it a stick could be learned upside down and
+# the only way to find out was to fly.
+MANCHES = [('monter', 'le manche GAUCHE : vers le HAUT d abord, puis en bas',
+            'monter, puis descendre'),
+           ('pencher_cote', 'le manche DROIT : vers la DROITE d abord,'
+            ' puis a gauche', 'aller a l EST, puis a l ouest'),
+           ('pencher_avant', 'le manche DROIT : vers le HAUT d abord,'
+            ' puis en bas', 'aller au NORD (port USB-C), puis au sud'),
+           ('tourner', 'le manche GAUCHE : vers la DROITE d abord,'
+            ' puis a gauche', 'tourner le nez a droite, puis a gauche')]
 
 
 def lire_radio(nom):
@@ -1617,7 +1620,7 @@ def calibrer_radio(nom, course_mini=0.3, calme=0.6):
         repos = lire()
         if repos is None:
             return 1
-        vus = {}
+        vus, premier = {}, {}
         while True:
             if safety.lire_touche() in (b'q', b'Q'):
                 return 1
@@ -1629,6 +1632,8 @@ def calibrer_radio(nom, course_mini=0.3, calme=0.6):
                     continue
                 lo, hi = vus.get(i, (x, x))
                 vus[i] = (min(lo, x), max(hi, x))
+                if i not in premier and abs(x - r) > 0.15:
+                    premier[i] = 1 if x > r else -1
             bouges = [(hi - lo, i) for i, (lo, hi) in vus.items()
                       if hi - lo >= course_mini]
             if not bouges:
@@ -1652,11 +1657,12 @@ def calibrer_radio(nom, course_mini=0.3, calme=0.6):
                 if dernier is None or abs(x - dernier) > 0.02:
                     immobile, dernier = time.time(), x
                 time.sleep(0.02)
+            sens = premier.get(i, 1)
             manches[cle] = {'axe': i, 'mini': lo, 'maxi': hi,
-                            'repos': repos[i]}
+                            'repos': repos[i], 'sens': sens}
             pris.add(i)
             print(f'      vu : axe {i}, de {lo:+.2f} a {hi:+.2f},'
-                  f' repos {repos[i]:+.2f}', flush=True)
+                  f' repos {repos[i]:+.2f}, sens {sens:+d}', flush=True)
             break
 
     # Wait for the sticks to be released rather than sampling right after
@@ -1701,12 +1707,14 @@ def manche(carte, axes, cle, mort=0.06):
     if hi - lo < 0.2:
         return 0.0
     brut = axes[d['axe']]
+    sens = d.get('sens', 1)
     if cle == 'monter':
-        return max(0.0, min(1.0, (brut - lo) / (hi - lo)))
+        v = max(0.0, min(1.0, (brut - lo) / (hi - lo)))
+        return v if sens > 0 else 1.0 - v
     cote = (hi - repos) if brut >= repos else (repos - lo)
     if cote < 0.05:
         return 0.0
-    x = max(-1.0, min(1.0, (brut - repos) / cote))
+    x = max(-1.0, min(1.0, (brut - repos) / cote)) * sens
     return 0.0 if abs(x) < mort else x
 
 
@@ -1742,6 +1750,8 @@ def cmd_radio(a):
     print(f'Manche de montee = {cible}, penches ='
           f' {safety.ANGLE_MAX_PILOTE:.0f} deg, lacet ='
           f' {safety.LACET_MAX_PILOTE:.0f} deg/s, {a.duree:.0f} s maximum.')
+    print('Manche droit vers le haut = vers le NORD, le port USB-C ;'
+          ' vers la droite = vers l EST.')
     if a.mode == 'poussee':
         print('Le manche commande la poussee : rien ne tient l altitude a ta'
               ' place, et rien ne peut pousser sans toi.')
@@ -1862,6 +1872,12 @@ def cmd_radio(a):
                 # but the drone is still up.
                 motif = 'manette perdue'
                 break
+            # Signs traced through the firmware's X mixing, USB-C at north:
+            # m1/m4 are the north pair and both take +pitch, so a positive
+            # control pitch lifts the north side and the drone goes south.
+            # cflib packs -pitch on the wire, so a positive argument here is
+            # north. Roll is packed as is, and m1/m2 are the east pair taking
+            # -roll, so a positive argument is east.
             roulis = manche(carte, axes, 'pencher_cote') * safety.ANGLE_MAX_PILOTE
             tangage = manche(carte, axes, 'pencher_avant') * safety.ANGLE_MAX_PILOTE
             lacet = manche(carte, axes, 'tourner') * safety.LACET_MAX_PILOTE
