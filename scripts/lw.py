@@ -1466,7 +1466,22 @@ def cmd_t1(a):
                 consignes.append(f'{a.distance*100:.0f} cm {direction}')
                 if a.retours:
                     consignes.append('retour au point de depart')
+        def _mort():
+            # A stopped log reads as a perfect measurement: enr keeps handing
+            # back the last row it got, so the height stays put and dx comes
+            # out at exactly 0.000. Five gestures were recorded that way
+            # against a drone that had already stopped answering.
+            muet = time.time() - enr.vu_flux
+            if muet <= safety.SILENCE_FLUX_S:
+                return False
+            print(f'\n[STOP] plus aucune donnee depuis {muet:.1f} s : lien'
+                  ' tombe ou drone redemarre. Ce qui suivrait ne serait que'
+                  ' la derniere valeur recue.')
+            return True
+
         for n, consigne in enumerate(consignes, 1):
+            if _mort():
+                break
             rep = (n - 1) // (2 if a.retours else 1) % a.repetitions + 1
             print(f'\n>>> [{n}/{len(consignes)}] {consigne}')
             print('    Mets le drone au-dessus du PREMIER repere.')
@@ -1497,6 +1512,8 @@ def cmd_t1(a):
             time.sleep(T1_GESTE)
             print('    STOP, immobile')
             time.sleep(0.3)
+            if _mort():
+                break
             hb = enr.valeur('diag', 'range.zrange')
             xb, yb = enr.derive
             gestes.append((rep, consigne, xb - xa, yb - ya, min(ha, hb)))
