@@ -1405,12 +1405,17 @@ def cmd_t1(a):
     """
     print('Aucun moteur ne tourne.\n')
     print('Montage, sans rien de special :')
-    print('  1. une surface texturee et mate sur la table (planche, journal)')
-    print('  2. le drone pose sur un livre d environ 10 cm, le livre sur la'
-          ' surface')
-    print('  3. ta regle a cote, pour mesurer le glissement du livre')
-    print('Tu glisses le LIVRE, pas le drone : la hauteur reste constante et'
-          ' le drone ne bouge pas dessus.\n')
+    print('  1. une surface texturee et mate POSEE SUR LA TABLE, qui ne bouge'
+          ' plus de tout le test (planche, journal, carton)')
+    print('  2. ta regle a cote d elle, deux reperes a'
+          f' {a.distance*100:.0f} cm')
+    print('  3. le drone TENU A LA MAIN, 15 a 25 cm au-dessus d elle')
+    print('Tu deplaces le DRONE au-dessus de la surface. La surface ne bouge'
+          ' jamais :')
+    print('  - le drone pose sur un livre regarde la couverture du livre, a'
+          ' 2 cm : le capteur n y est pas net et le test ne mesure rien ;')
+    print('  - glisser la surface sous un drone immobile donne le flux a l'
+          ' envers, donc le signe inverse de celui qu on cherche.\n')
 
     cf = connecter(attente_toc=3.0)
     stop = threading.Event()
@@ -1457,13 +1462,13 @@ def cmd_t1(a):
                     consignes.append('retour au point de depart')
         for n, consigne in enumerate(consignes, 1):
             rep = (n - 1) // (2 if a.retours else 1) % a.repetitions + 1
-            _attendre_touche(f'\n>>> [{n}/{len(consignes)}] Glisse le livre'
-                             f' {consigne}'
-                             '\n    1. place-le au depart, immobile  ->'
-                             ' appuie sur une touche')
+            _attendre_touche(f'\n>>> [{n}/{len(consignes)}] Deplace le'
+                             f' DRONE {consigne}'
+                             '\n    1. tiens-le au repere de depart, immobile'
+                             '  -> appuie sur une touche')
             xa, ya = enr.derive
-            _attendre_touche('    2. glisse-le, lache, immobile     ->'
-                             ' appuie a nouveau')
+            _attendre_touche('    2. amene-le a l autre repere, immobile'
+                             '      -> appuie a nouveau')
             xb, yb = enr.derive
             gestes.append((rep, consigne, xb - xa, yb - ya))
             print(f'    dx {xb - xa:+.3f} m   dy {yb - ya:+.3f} m')
@@ -1484,6 +1489,19 @@ def cmd_t1(a):
     print(f"\n{'='*66}")
     print(f'echantillons : {recu} recus sur {attendu} attendus en {duree:.0f} s'
           f' ({100*recu/max(attendu,1):.0f} %)')
+    import analyse
+    diag = analyse.lire_csv(os.path.join(enr.dossier, 'diag.csv'))
+    z = sorted(e['zrange'] for e in diag) if diag else []
+    h = z[len(z) // 2] / 1000.0 if z else 0.0
+    # Printed before anything else because it decides whether the rest means
+    # anything. HAUTEUR_VOL_M is the PMW3901's focus limit: under it the
+    # sensor sends nothing usable, the filter integrates accelerometer bias,
+    # and the gestures ride on tens of metres of drift.
+    if h and h < safety.HAUTEUR_VOL_M:
+        print(f'FAIL  hauteur : mediane {h*100:.0f} cm, sous les'
+              f' {safety.HAUTEUR_VOL_M*100:.0f} cm de nettete du capteur.'
+              ' Test nul : rien en dessous ne veut dire quoi que ce soit.'
+              ' Tiens le drone plus haut au-dessus de la surface.')
     if repos:
         etat = 'PASS' if max(repos) <= T1_REPOS else 'FAIL'
         print(f'{etat}  repos : {repos[0]:.3f} m en x, {repos[1]:.3f} m en y'
@@ -1520,8 +1538,6 @@ def cmd_t1(a):
         print(f"{'PASS' if ok else 'FAIL'}  retours : plus grand ecart"
               f" {max(retours):.3f} m")
 
-    import analyse
-    diag = analyse.lire_csv(os.path.join(enr.dossier, 'diag.csv'))
     if diag:
         mauvais = sum(1 for e in diag if int(e['motion']) != MOTION_VALIDE)
         print(f"\n{'PASS' if mauvais == 0 else 'WARN'}  motion : {mauvais} sur"
@@ -1529,12 +1545,10 @@ def cmd_t1(a):
               ' firmware ne pousse rien au filtre dans ce cas')
         sq = sorted(int(e['squal']) for e in diag)
         sh = sorted(int(e['shutter']) for e in diag)
-        z = sorted(e['zrange'] for e in diag)
         print(f'      squal median {sq[len(sq)//2]}, shutter median'
               f' {sh[len(sh)//2]}, ToF {z[0]:.0f} a {z[-1]:.0f} mm')
         # 409.3 pixels per (metre travelled / metre of height), from
         # kalman_core.c: Npix 30 over thetapix 4.2 degrees.
-        h = (z[len(z)//2]) / 1000.0
         if h > 0:
             print(f'      a {h*100:.0f} cm, {a.distance*100:.0f} cm devraient'
                   f' donner ~{409.3*a.distance/h:.0f} pixels cumules')
