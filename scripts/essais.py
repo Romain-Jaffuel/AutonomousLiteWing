@@ -78,7 +78,7 @@ class Manette:
         return {0: 0.0, 1: tangage, 2: gaz * 2 - 1, 3: 0.0}[k]
 
 
-def essai_radio_hauteur():
+def essai_radio_hauteur(muet=False):
     pygame = types.SimpleNamespace(
         event=types.SimpleNamespace(pump=lambda: None),
         joystick=types.SimpleNamespace(get_count=lambda: 1), error=Exception)
@@ -131,11 +131,42 @@ def essai_radio_hauteur():
         ('la descente finit par des zeros',
          envois[-1] == ('setpoint', 0, 0, 0, 0)),
     ]
+    if muet:
+        return True
     for libelle, ok in verdicts:
         print(f"  {'PASS' if ok else 'FAIL'}  {libelle}")
     return all(ok for _, ok in verdicts)
 
 
+def essai_descente_batterie():
+    """A pack that collapses during the descent must cut it short."""
+    envois.clear()
+    Enr.lectures = 0
+    plat = []
+
+    def vbat(self, bloc, cle):
+        if cle == 'range.zrange':
+            Enr.lectures += 1
+            return 150.0 if Enr.lectures < 60 else 400.0
+        if cle == 'pm.vbat':
+            plat.append(1)
+            return 4.0 if len(plat) < 40 else 3.0
+        return 0.0
+
+    Enr.valeur = vbat
+    essai_radio_hauteur(muet=True)
+    zd = [e for e in envois if e[0] == 'zdistance']
+    haut = max(range(len(zd)), key=lambda i: zd[i][4]) if zd else 0
+    pose = zd[haut:]
+    ok = bool(pose) and pose[-1][4] > 0.15 + 1e-6      # never reached the floor
+    print(f"  {'PASS' if ok else 'FAIL'}  batterie effondree : la descente"
+          ' est coupee avant le sol')
+    return ok
+
+
 if __name__ == '__main__':
     print('radio --mode hauteur, sans drone :')
-    sys.exit(0 if essai_radio_hauteur() else 1)
+    bon = essai_radio_hauteur()
+    print('\nbatterie qui lache pendant la descente :')
+    bon = essai_descente_batterie() and bon
+    sys.exit(0 if bon else 1)

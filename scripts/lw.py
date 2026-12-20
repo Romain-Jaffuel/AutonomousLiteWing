@@ -2142,16 +2142,40 @@ def cmd_radio(a):
             # in the first place. Ramping the thrust to zero from flight
             # height landed it hard, and with the thrust in use unreadable it
             # cut outright - the drop the pilot complained about.
-            z = cible_z
-            while z > sol:
+            # The guards hold during the descent too. Without them this
+            # loop kept commanding a height for three seconds while the pack
+            # collapsed to 3.06 V, the attitude loop lost authority and the
+            # drone tumbled - and it was the descent that got the blame.
+            def _abandon():
+                r, p = enr.assiette
+                v = enr.valeur('etat', 'pm.vbat')
+                if safety.assiette_excessive(r, p):
+                    return f'assiette {max(abs(r), abs(p)):.0f} deg'
+                if v and v < safety.VBAT_PLANCHER:
+                    return f'batterie {v:.2f} V'
+                if time.time() - enr.vu_flux > safety.SILENCE_FLUX_S:
+                    return 'plus de mesures'
+                return None
+
+            z, arret = cible_z, None
+            while z > sol and not arret:
                 z -= safety.VITESSE_DESCENTE * safety.PAS_SETPOINT
+                cmd['v'] = int(1000 * max(z, sol))
                 cf.commander.send_zdistance_setpoint(
                     a.trim_roll, -a.trim_pitch, 0, max(z, sol))
                 time.sleep(safety.PAS_SETPOINT)
+                arret = _abandon()
             for _ in range(int(safety.POSE_S / safety.PAS_SETPOINT)):
+                if arret:
+                    break
+                cmd['v'] = int(1000 * sol)
                 cf.commander.send_zdistance_setpoint(
                     a.trim_roll, -a.trim_pitch, 0, sol)
                 time.sleep(safety.PAS_SETPOINT)
+                arret = _abandon()
+            if arret:
+                print(f'[STOP] pendant la descente : {arret} -> coupure')
+            cmd['v'] = 0
             for _ in range(5):
                 cf.commander.send_setpoint(0, 0, 0, 0)
                 time.sleep(safety.PAS_SETPOINT)
