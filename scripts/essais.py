@@ -66,7 +66,7 @@ class Enr:
 
 class Manette:
     """Throttle down, then up with the pitch stick full forward, then down."""
-    PLAN = [(0.0, 0.0)] * 3 + [(0.6, 1.0)] * 14 + [(0.0, 0.0)] * 20
+    PLAN = [(0.0, 0.0)] * 3 + [(0.6, 1.0)] * 60
 
     def __init__(self): self.i = 0
     def get_init(self): return True
@@ -95,37 +95,41 @@ def essai_radio_hauteur():
 
     zd = [e for e in envois if e[0] == 'zdistance']
     sp = [e for e in envois if e[0] == 'setpoint']
+    # The landing is everything after the held height stopped rising.
+    haut = max(range(len(zd)), key=lambda i: zd[i][4]) if zd else 0
+    vol, pose = zd[:haut + 1], zd[haut:]
+    sol, plafond = 0.15, 0.15 + 0.40          # the fake stands on two books
     verdicts = [
         ('gaz en bas : rien que des zeros',
          bool(sp) and all(e[1:] == (0, 0, 0, 0) for e in sp)),
-        ('gaz en bas : aucune consigne de hauteur',
-         all(e[4] > 0 for e in zd)),
-        ('gaz en haut : une consigne de hauteur part',
-         len(zd) > 0),
-        # Standing on two books the sensor reads 150 mm, so the held height
-        # runs from 150+80 mm to 150+150 mm.
+        ('gaz en bas avant le decollage : aucun moteur',
+         all(e[0] == 'setpoint' for e in envois[:3])),
+        ('gaz en haut : une consigne de hauteur part', len(vol) > 2),
         ('hauteur tenue comptee au-dessus du sol ou il est pose',
-         all(0.15 + 0.08 - 1e-6 <= e[4] <= 0.15 + 0.40 + 1e-6 for e in zd)),
-        # Stick at 60 % is just above centre, so the held height must rise
-        # slowly rather than jump to a value the stick position dictates.
+         all(sol + 0.08 - 1e-6 <= e[4] <= plafond + 1e-6 for e in vol)),
         ('manche au-dessus du centre : la hauteur monte',
-         len(zd) > 2 and zd[-1][4] > zd[0][4]),
+         len(vol) > 2 and vol[-1][4] > vol[0][4]),
         ('la montee est progressive, pas un saut',
-         all(abs(zd[i+1][4] - zd[i][4]) <= 0.10 * 0.05 + 1e-9
-             for i in range(len(zd) - 1))),
+         all(abs(vol[i + 1][4] - vol[i][4]) <= 0.10 * 0.05 + 1e-9
+             for i in range(len(vol) - 1))),
         # send_zdistance_setpoint packs pitch as is and send_setpoint packs
         # -pitch, so north on the wire is a negative pitch in both.
         ('manche avant = tangage negatif sur le fil, donc le nord',
-         bool(zd) and all(e[2] < 0 for e in zd)),
+         bool(vol) and all(e[2] < 0 for e in vol)),
         # Trim roll +2 east and pitch -1 south, against a drift measured west
-        # to north-west on every flight. Pitch is negated on the wire, so a
-        # southward trim arrives as +1.
+        # to north-west on every flight.
         ('trim roulis vers l est present sur le fil',
          bool(zd) and all(e[1] > 2.0 - 1e-6 for e in zd)),
-        ('trim tangage vers le sud present sur le fil',
-         bool(zd) and all(e[2] < -12.0 + 1.0 + 1e-6 for e in zd)),
-        ('pas de decollage declare avant que le manche monte',
-         not any(e[0] == 'zdistance' for e in envois[:3])),
+        ('trim tangage vers le sud sur toute la descente',
+         bool(pose) and all(abs(e[2] - 1.0) < 1e-6 for e in pose[1:])),
+        ('la descente est progressive',
+         max((abs(pose[i + 1][4] - pose[i][4])
+              for i in range(len(pose) - 1)), default=0)
+         <= 0.12 * 0.05 + 1e-9),
+        ('la descente va jusqu au sol',
+         bool(pose) and abs(pose[-1][4] - sol) < 1e-6),
+        ('la descente finit par des zeros',
+         envois[-1] == ('setpoint', 0, 0, 0, 0)),
     ]
     for libelle, ok in verdicts:
         print(f"  {'PASS' if ok else 'FAIL'}  {libelle}")

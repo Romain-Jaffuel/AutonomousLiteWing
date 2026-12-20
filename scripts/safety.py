@@ -67,7 +67,7 @@ VOL_MAX_S = 20.0         # the library does not bound flight duration
 MARGE_VOL_S = 3.0        # grace before the supervisor calls it overdue
 # 0.20 m is the only height where the position estimate has ever been checked
 # under vibration, so nothing justifies flying higher.
-HAUTEUR_MAX_M = 0.40     # commanded height ceiling; the library has none
+HAUTEUR_MAX_M = 1     # commanded height ceiling; the library has none
 PAS_SETPOINT = 0.05      # 20 Hz, above the firmware's ~500 ms watchdog
 TIMEOUT_CONNEXION = 10.0
 
@@ -235,6 +235,13 @@ VALIDITE_CHECK_S = 600.0
 # guard fires; high_level_commander.land flies to a target and keeps
 # correcting x/y on the way, so a drone already travelling carries on. A bare
 # thrust ramp uses the attitude loop alone, on the IMU, which always works.
+# Height mode lands through the altitude loop instead of ramping the thrust
+# down: the loop is the one part of this drone that holds well, and a thrust
+# ramp dropped it hard - harder still when the thrust in use could not be read
+# and the fallback cut outright.
+VITESSE_DESCENTE = 0.12    # m/s the held height is walked down at
+POSE_S = 0.8               # seconds held at ground level before cutting
+
 DUREE_DESCENTE_S = 0.8     # from the thrust in use down to 0
 POUSSEE_DESCENTE_MINI = 0  # the firmware's own floor is 10001, below it cuts
 

@@ -2133,7 +2133,29 @@ def cmd_radio(a):
     coupe = motif == 'Ctrl+C'
     print(f"\n[STOP] {motif} -> {'coupure' if coupe else 'descente'}")
     try:
-        if coupe or not descendre(None, cf, enr.poussee):
+        if coupe:
+            for _ in range(5):
+                cf.commander.send_setpoint(0, 0, 0, 0)
+                time.sleep(safety.PAS_SETPOINT)
+        elif a.mode == 'hauteur' and cible_z is not None:
+            # Down through the altitude loop, which is what held the drone up
+            # in the first place. Ramping the thrust to zero from flight
+            # height landed it hard, and with the thrust in use unreadable it
+            # cut outright - the drop the pilot complained about.
+            z = cible_z
+            while z > sol:
+                z -= safety.VITESSE_DESCENTE * safety.PAS_SETPOINT
+                cf.commander.send_zdistance_setpoint(
+                    a.trim_roll, -a.trim_pitch, 0, max(z, sol))
+                time.sleep(safety.PAS_SETPOINT)
+            for _ in range(int(safety.POSE_S / safety.PAS_SETPOINT)):
+                cf.commander.send_zdistance_setpoint(
+                    a.trim_roll, -a.trim_pitch, 0, sol)
+                time.sleep(safety.PAS_SETPOINT)
+            for _ in range(5):
+                cf.commander.send_setpoint(0, 0, 0, 0)
+                time.sleep(safety.PAS_SETPOINT)
+        elif not descendre(None, cf, enr.poussee):
             for _ in range(5):
                 cf.commander.send_setpoint(0, 0, 0, 0)
                 time.sleep(safety.PAS_SETPOINT)
