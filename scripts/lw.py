@@ -643,6 +643,7 @@ def cmd_diff(a):
 
 
 # --- check ------------------------------------------------------------------
+CHECK_REPOS_S = 1.5        # still phase, before the operator is asked to move
 # Two blocks: a CRTP block holds about 26 bytes, and these would not fit in one.
 CHECK_BLOCS = {
     # shutter says whether the flow sensor can see: it is how wide it had to
@@ -730,7 +731,7 @@ def cmd_check(a):
             except Exception as e:
                 manquants.append(f'{nom} ({type(e).__name__})')
 
-        repos = _collecte(cf, 1.5, sacs)
+        repos = _collecte(cf, CHECK_REPOS_S, sacs)
         # The height matters as much as the movement: squal measured 73-94 at
         # 19 cm over the same cardboard and 21 at 58-129 cm, and the estimate
         # only holds close in. Asking for movement without a height produced
@@ -785,11 +786,16 @@ def cmd_check(a):
 
     # Height must not merely exist, it must move when the drone is lifted.
     h = [e['range.zrange'] for e in cap if e['range.zrange'] > 0]
+    hauteur_ok = False
     if not h:
         r.append(('FAIL', 'hauteur', 'zrange nul, module absent ?'))
+    elif not safety.hauteur_valide(max(h)):
+        r.append(('FAIL', 'hauteur', f'{max(h):.0f} mm : hors de portee du'
+                  ' VL53L1X, ce n est pas une distance'))
     elif max(h) - min(h) <= 0:
         r.append(('FAIL', 'hauteur', f'fige a {h[0]:.0f} mm, ne suit pas le mouvement'))
     else:
+        hauteur_ok = True
         r.append(('PASS', 'hauteur', f'{min(h):.0f} a {max(h):.0f} mm'))
 
     d = sum(abs(e['motion.deltaX']) + abs(e['motion.deltaY']) for e in bouge)
@@ -867,14 +873,27 @@ def cmd_check(a):
 
     if not est:
         r.append(('FAIL', 'estime', '--  (stateEstimate muet)'))
+    elif not hauteur_ok:
+        # The firmware turns flow into a velocity by multiplying it by the
+        # estimated height. With no height the position cannot mean anything,
+        # and a verdict printed here would be read as though it did.
+        r.append(('FAIL', 'estime', '--  (hauteur invalide : le firmware'
+                  ' convertit le flux en vitesse par la hauteur)'))
     else:
         au_repos = _course(repos['estime'])
         bouge = est[len(repos['estime']):] or est
         en_mouvement = _course(bouge)
         taux = en_mouvement / max(a.duree, 0.1)
+        # The rest phase is judged too, not just printed: a run wandering
+        # 1.76 m while the drone was held still passed on the movement rate
+        # alone.
+        taux_repos = au_repos / CHECK_REPOS_S
         if taux > safety.DERIVE_MAX_MS:
             r.append(('FAIL', 'estime', f'{taux:.1f} m/s de course : la'
                       ' position diverge, elle ne suit pas le drone'))
+        elif taux_repos > safety.DERIVE_MAX_MS:
+            r.append(('FAIL', 'estime', f'{au_repos*100:.0f} cm pendant le'
+                      f' repos ({taux_repos:.1f} m/s) : elle part toute seule'))
         elif en_mouvement < safety.REPONSE_MINI_M:
             r.append(('FAIL', 'estime', f'{en_mouvement*100:.0f} cm seulement'
                       f' pendant le mouvement : elle ne repond pas'))
