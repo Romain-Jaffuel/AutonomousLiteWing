@@ -63,7 +63,7 @@ VBAT_VERDICT = 3.70      # below this, no balance verdict: the motor spread
 VBAT_COMPARABLE = 3.90   # below this, thrust figures are not comparable
                          # between runs
 
-VOL_MAX_S = 20.0         # the library does not bound flight duration
+VOL_MAX_S = 60.0         # the library does not bound flight duration
 MARGE_VOL_S = 3.0        # grace before the supervisor calls it overdue
 # 0.20 m is the only height where the position estimate has ever been checked
 # under vibration, so nothing justifies flying higher.
