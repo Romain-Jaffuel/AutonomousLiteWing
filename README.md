@@ -4,12 +4,9 @@ A low-cost indoor drone flown from a PC: a LiteWing quadcopter controlled over
 Wi-Fi through `cflib`, with an on-board camera whose video is processed in
 Python on the PC.
 
-![HUD over the live camera feed](media/hud.jpg)
+<img src="media/materiel.jpg" width="420" alt="LiteWing and RadioMaster Pocket">
 
-*The HUD over a live frame from the drone's camera, processed on the PC: each
-detection with its class and distance, the nearest obstacle left, centre and
-right along the bottom, processing time, frame rate and camera temperature.
-Flight readings show `--` because the drone was powered off for this capture.*
+*The LiteWing and the RadioMaster Pocket used to fly it from the PC.*
 
 ## What it does
 
@@ -44,11 +41,14 @@ flowchart LR
 `scripts/safety.py` holds every limit and runtime setting; `scripts/lw.py` is
 the only file that talks to the drone.
 
+![HUD over the live camera feed](media/hud.jpg)
+
+*The HUD over a live frame from the drone's camera, processed on the PC: each
+detection with its class and distance, the nearest obstacle left, centre and
+right along the bottom, processing time, frame rate and camera temperature.
+Flight readings show `--` because the drone was powered off for this capture.*
+
 ## Hardware
-
-<img src="media/materiel.jpg" width="420" alt="LiteWing and RadioMaster Pocket">
-
-*The LiteWing and the RadioMaster Pocket used to fly it from the PC.*
 
 - LiteWing quadcopter: ESP32-S3, brushed motors, Crazyflie-class firmware.
   Component U1 on the flight board was replaced.
