@@ -48,6 +48,11 @@ detection with its class and distance, the nearest obstacle left, centre and
 right along the bottom, processing time, frame rate and camera temperature.
 Flight readings show `--` because the drone was powered off for this capture.*
 
+![Depth map over the HUD](media/profondeur.jpg)
+
+*The same frame through the monocular depth model, under the OSD: warm is
+near, cool is far.*
+
 ## Hardware
 
 - LiteWing quadcopter: ESP32-S3, brushed motors, Crazyflie-class firmware.
