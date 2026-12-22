@@ -13,8 +13,9 @@
 
 // The drone's access point hands out no DHCP lease (seen from the PC, which
 // stayed on 169.254.x.x), so the address is fixed, next to the PC's .100.
-const char *SSID_DRONE = "LiteWing_68EE8FCF8141";
-const char *MDP_DRONE = "12345678";
+// Both are the drone's own, set before flashing: the name ends with its MAC.
+const char *SSID_DRONE = "LiteWing_XXXXXXXXXXXX";
+const char *MDP_DRONE = "********";
 const IPAddress IP_FIXE(192, 168, 43, 50), PASSERELLE(192, 168, 43, 42),
     MASQUE(255, 255, 255, 0);
 

@@ -176,8 +176,13 @@ def resumer(dossier):
     if 'commande_max' in s:
         # For a flight the commande column holds a target height in mm, so
         # subtracting a thrust from it printed a meaningless 'ecart +40097'.
+        # Only a ramp logs a thrust there; radio logs a height or a thrust
+        # depending on its mode, so neither is subtracted.
         if s.get('mode') == 'vol':
             print(f"  hauteur demandee {s['commande_max']} mm,"
+                  f" thrust applique {s['thrust_max']:.0f}")
+        elif s.get('mode') != 'ramp':
+            print(f"  consigne max {s['commande_max']},"
                   f" thrust applique {s['thrust_max']:.0f}")
         else:
             print(f"  commande max {s['commande_max']}, thrust applique"

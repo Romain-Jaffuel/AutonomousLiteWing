@@ -2,14 +2,18 @@
 # internet: switch to the drone, measure, write everything to a file, switch
 # back. Needs elevation for the fixed address the drone requires.
 #
-#   powershell -ExecutionPolicy Bypass -File scripts\test_cam_wifi.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts\test_cam_wifi.ps1 -MotDePasse <cle du drone>
 
+param([Parameter(Mandatory)][string]$MotDePasse)
 $ErrorActionPreference = 'Continue'
 $racine = Split-Path -Parent $PSScriptRoot
 $uv = "$env:USERPROFILE\.local\bin\uv.exe"
 $py = Join-Path $racine '.venv-vision\Scripts\python.exe'
 $carte = 'WiFi'
-$ssid = 'LiteWing_68EE8FCF8141'
+# The drone's network is the only one named LiteWing_<MAC>.
+$ssid = (netsh wlan show networks | Select-String 'SSID \d+ : (LiteWing_\w+)' |
+    Select-Object -First 1).Matches.Groups[1].Value
+if (-not $ssid) { Write-Host 'aucun reseau LiteWing_ visible'; exit 1 }
 $sortie = Join-Path $racine ("data\cam_wifi\" + (Get-Date -Format 'yyyy-MM-dd_HHmmss'))
 New-Item -ItemType Directory -Force $sortie | Out-Null
 $journal = Join-Path $sortie 'resultat.txt'
@@ -35,7 +39,7 @@ if (-not (netsh wlan show profiles | Select-String $ssid)) {
   <connectionType>ESS</connectionType><connectionMode>manual</connectionMode>
   <MSM><security>
     <authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>
-    <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>12345678</keyMaterial></sharedKey>
+    <sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>$MotDePasse</keyMaterial></sharedKey>
   </security></MSM>
 </WLANProfile>
 "@
