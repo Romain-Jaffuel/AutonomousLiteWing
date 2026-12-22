@@ -50,9 +50,9 @@ Flight readings show `--` because the drone was powered off for this capture.*
 
 ![Depth map over the HUD](media/profondeur.jpg)
 
-*The same frame through the same monocular depth model, under the OSD: warm
-is near, cool is far. Rendered offline at 640 px with the OSD text removed
-from the input and the edges aligned on the image; live, it runs at 320 px.*
+*The same frame through Depth Anything V2 Small, computed offline with the OSD
+text removed: warm is near, cool is far. The live HUD runs the lighter
+`yolo26n-depth` at 320 px, which places the far right of this room too close.*
 
 ## Hardware
 
