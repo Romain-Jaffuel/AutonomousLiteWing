@@ -46,6 +46,10 @@ the only file that talks to the drone.
 
 ## Hardware
 
+<img src="media/materiel.jpg" width="420" alt="LiteWing and RadioMaster Pocket">
+
+*The LiteWing and the RadioMaster Pocket used to fly it from the PC.*
+
 - LiteWing quadcopter: ESP32-S3, brushed motors, Crazyflie-class firmware.
   Component U1 on the flight board was replaced.
 - Position module: PMW3901 optical flow and VL53L1X time-of-flight rangefinder.
