@@ -50,10 +50,6 @@ Flight readings show `--` because the drone was powered off for this capture.*
 
 ![Depth map over the HUD](media/profondeur.jpg)
 
-*The same frame through Depth Anything V2 Small, computed offline with the OSD
-text removed: warm is near, cool is far. The live HUD runs the lighter
-`yolo26n-depth` at 320 px, which places the far right of this room too close.*
-
 ## Hardware
 
 - LiteWing quadcopter: ESP32-S3, brushed motors, Crazyflie-class firmware.
@@ -87,13 +83,6 @@ they share (power cycle only, since the firmware probes sensors at boot). The
 pre-flight check names which one it sees. Diagnosed from logs and firmware
 source, without a multimeter.
 
-**A drone that armed itself.** On the radio, the drone flew into a wall with
-the throttle at the bottom. Two causes: the bottom of the stick sent a height
-target of 0 m, which the firmware answered by spinning all four motors, and the two
-`cflib` setpoint calls pack pitch with opposite signs. The motors are now held
-off below 5 % of stick travel, both paths send the same sign, and the radio
-path is run against a simulated drone before any flight.
-
 **A rangefinder reading 0 mm.** A VL53L1X reads 0 below its minimum range, so
 0 mm is normal on the ground; under thrust the altitude loop reads it as "still
 on the floor" and saturates all four motors, which it did once. 0 mm is now
@@ -124,7 +113,7 @@ uv run scripts/lw.py check              # pre-flight, no motors, PASS/FAIL
 uv run scripts/lw.py radio --mode hauteur
 uv run scripts/lw.py voir --png         # summary and plot of the last run
 uv run scripts/essais.py                # radio path against a simulated drone
-.venv-vision/Scripts/python.exe scripts/vision.py --source http://192.168.43.50:81/stream --taille 1.70
+.venv-vision/Scripts/python.exe scripts/vision.py
 ```
 
 Only one process may talk to the drone at a time. No firmware on the drone was
