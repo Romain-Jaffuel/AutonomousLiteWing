@@ -4,7 +4,7 @@ A low-cost indoor drone flown from a PC: a LiteWing quadcopter controlled over
 Wi-Fi through `cflib`, with an on-board camera whose video is processed in
 Python on the PC.
 
-<img src="media/materiel.jpg" width="420" alt="LiteWing and RadioMaster Pocket">
+<img src="media/materiel.jpg" width="600" alt="LiteWing and RadioMaster Pocket">
 
 *The LiteWing and the RadioMaster Pocket used to fly it from the PC.*
 
