@@ -4,11 +4,12 @@ A low-cost indoor drone flown from a PC: a LiteWing quadcopter controlled over
 Wi-Fi through `cflib`, with an on-board camera whose video is processed in
 Python on the PC.
 
-![Camera stream on the PC: obstacle zones with distances, monocular depth](media/hud.jpg)
+![HUD over the live camera feed](media/hud.jpg)
 
-*Live camera frame from the drone, processed on the PC: three obstacle zones
-with their estimated distance (left), monocular depth (right), 20 fps, 36 ms
-per frame.*
+*The HUD over a live frame from the drone's camera, processed on the PC: each
+detection with its class and distance, the nearest obstacle left, centre and
+right along the bottom, processing time, frame rate and camera temperature.
+Flight readings show `--` because the drone was powered off for this capture.*
 
 ## What it does
 
@@ -18,9 +19,10 @@ per frame.*
 - Checks the drone before every flight without spinning a motor, and refuses to
   take off on an invalid rangefinder reading.
 - Logs every run to CSV as it happens and turns it into a summary and a plot.
-- Streams the camera over the drone's own Wi-Fi to the PC, where a detector and
-  a monocular depth model run on each frame, shown in a live Rerun HUD
-  alongside the drone's telemetry.
+- Streams the camera over the drone's own Wi-Fi or USB to the PC, where a
+  detector with tracking and a monocular depth model run on each frame, shown
+  in a live Rerun HUD alongside the drone's telemetry. The depth scale is set
+  from a person of known height (`--taille`) or a printed marker.
 - Replays the radio flight path against a simulated drone and asserts every
   packet that would reach it (`scripts/essais.py`).
 
@@ -112,7 +114,7 @@ uv run scripts/lw.py check              # pre-flight, no motors, PASS/FAIL
 uv run scripts/lw.py radio --mode hauteur
 uv run scripts/lw.py voir --png         # summary and plot of the last run
 uv run scripts/essais.py                # radio path against a simulated drone
-.venv-vision/Scripts/python.exe scripts/vision.py --source http://192.168.43.50:81/stream
+.venv-vision/Scripts/python.exe scripts/vision.py --source http://192.168.43.50:81/stream --taille 1.70
 ```
 
 Only one process may talk to the drone at a time. No firmware on the drone was
