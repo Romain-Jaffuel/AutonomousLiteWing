@@ -38,6 +38,10 @@ PERSONNE = 0                       # COCO class id
 SECTEURS = ('gauche', 'centre', 'droite')
 
 
+MUET_USB_S = 5.0
+GRACE_USB_S = 25.0
+
+
 class Source:
     """Keeps only the newest frame: dropping old ones beats falling behind."""
 
@@ -77,6 +81,9 @@ class Source:
         # Camera's own health (/etat): temperature, signal, fps. Polled, not
         # per frame: it changes slowly and costs a round trip.
         self.etat_camera, self.t_etat = None, 0.0
+        # Opening the port reboots the XIAO, which then spends ~16 s looking
+        # for the drone's Wi-Fi before it answers: hence the grace period.
+        self.t_ok = time.perf_counter() + GRACE_USB_S
         self.lecteur = threading.Thread(target=self._lire, daemon=True)
         self.lecteur.start()
         if str(src).startswith('http'):
@@ -128,7 +135,14 @@ class Source:
             if time.perf_counter() - self.t_etat > 2.0:
                 self.t_etat = time.perf_counter()
                 self._etat_serie()
-            return self._image_serie()
+            ok, img = self._image_serie()
+            if ok:
+                self.t_ok = time.perf_counter()
+            elif time.perf_counter() - self.t_ok > MUET_USB_S:
+                # A camera that stops sending froze the HUD on its last frame;
+                # reopening reboots it.
+                raise OSError(f'aucune image depuis {MUET_USB_S:.0f} s')
+            return ok, img
         except (ValueError, json.JSONDecodeError):
             return False, None
         except Exception as e:
@@ -143,6 +157,7 @@ class Source:
                 try:
                     import serial
                     self.serie = serial.Serial(port, 115200, timeout=1.0)
+                    self.t_ok = time.perf_counter() + GRACE_USB_S
                     return False, None
                 except Exception:
                     continue
@@ -223,6 +238,25 @@ def distance_boite(prof, xyxy):
     cx, cy, dx, dy = (x1 + x2) // 2, (y1 + y2) // 2, (x2 - x1) // 4, (y2 - y1) // 4
     zone = prof[max(cy - dy, 0):cy + dy + 1, max(cx - dx, 0):cx + dx + 1]
     return float(np.median(zone)) if zone.size else float('nan')
+
+
+def etalonner_taille(vus, carte_brute, fy, taille, hauteur, echelle):
+    """Depth scale from a standing person of known height.
+
+    A body whose box touches neither the top nor the bottom of the frame
+    spans fy * taille / z pixels, which gives z; the depth model gives the
+    same body in its own units, and the ratio is the scale.
+    """
+    gens = [q for q in vus if q['personne']
+            and q['xyxy'][1] > 2 and q['xyxy'][3] < hauteur - 2]
+    if not gens:
+        return echelle
+    q = max(gens, key=lambda q: q['xyxy'][3] - q['xyxy'][1])
+    z = fy * taille / float(q['xyxy'][3] - q['xyxy'][1])
+    brute = distance_boite(carte_brute, q['xyxy'])
+    if brute > 0.05 and 0.05 < z / brute < 20.0:
+        echelle += 0.2 * (z / brute - echelle)
+    return echelle
 
 
 def touche():
@@ -648,7 +682,7 @@ def _txt(d, cle, fmt):
     return fmt.format(x) if x is not None else '--'
 
 
-def osd(img, vus, cible_id, obst, marques, ligne, tele=None):
+def osd(img, vus, cible_id, obst, marques, ligne, tele=None, base=320):
     """The readings burnt into the frame, laid out like the reference.
 
     The brief's positions are kept; the corners and borders, left empty by the
@@ -660,14 +694,14 @@ def osd(img, vus, cible_id, obst, marques, ligne, tele=None):
     global TYPO
     vue = img.copy()
     if vue.shape[1] < LARGEUR_HUD:
-        # The typography needs the room; detection stays at 320x240.
+        # The typography needs the room, whatever size detection runs at.
         h0 = int(round(vue.shape[0] * LARGEUR_HUD / vue.shape[1]))
         vue = cv2.resize(vue, (LARGEUR_HUD, h0), interpolation=cv2.INTER_LINEAR)
     h, w = vue.shape[:2]
     if TYPO is None or abs(TYPO.cellule - w / CELLULES) > 0.5:
         TYPO = Typo(POLICE, w)
     t = TYPO
-    k = w / 320.0                       # detections arrive in 320-wide coords
+    k = w / base                        # detections arrive in base-wide coords
     cell = t.cellule
     mx, my = 0.022 * w, 0.028 * h       # margin off the edges
     lh = t.hauteur(0.8)
@@ -835,10 +869,11 @@ def osd(img, vus, cible_id, obst, marques, ligne, tele=None):
     return vue
 
 
-def montrer(rr, t, img, carte, vus, cible_id, obst, marques, ligne, seuil, tele=None):
+def montrer(rr, t, img, carte, vus, cible_id, obst, marques, ligne, seuil, tele=None,
+            base=320):
     rr.set_time('t', duration=t)
     # JPEG: raw frames came to 12 MB/s.
-    rr.log('camera/image', rr.Image(osd(img, vus, cible_id, obst, marques, ligne, tele),
+    rr.log('camera/image', rr.Image(osd(img, vus, cible_id, obst, marques, ligne, tele, base),
                                     color_model='BGR').compress(jpeg_quality=85))
 
     for n, cote in zip(SECTEURS, ('left', 'center', 'right')):
@@ -933,6 +968,9 @@ def main():
     p.add_argument('--duree', type=float, default=0, help='s, 0 = jusqu a q')
     p.add_argument('--rerun', default='spawn', help='spawn, non, ou fichier .rrd')
     p.add_argument('--apercu', help='ecrit l image annotee chaque seconde')
+    p.add_argument('--captures', help='dossier ou ecrire le HUD toutes les 2 s')
+    p.add_argument('--taille', type=float, default=0,
+                   help='m, taille de la personne filmee, etalonne la distance ; 0 = non')
     p.add_argument('--mission', default=f'127.0.0.1:{mission.PORT_VISION}',
                    help='HOTE:PORT ou envoyer chaque observation (mission.py --direct), ou non')
     a = p.parse_args()
@@ -996,6 +1034,9 @@ def main():
     pool = ThreadPoolExecutor(2)       # detector and depth on different chips
     t0 = time.perf_counter()
     dernier_n, cible_id, cadence, t_apercu = 0, None, [], 0.0
+    t_capture, n_capture = 0.0, 0
+    if a.captures:
+        os.makedirs(a.captures, exist_ok=True)
     pc = Machine(src)
     tele = Telemetrie()
     try:
@@ -1016,10 +1057,17 @@ def main():
             carte = r_prof.depth.data.cpu().numpy() if hasattr(r_prof.depth.data, 'cpu') \
                 else np.asarray(r_prof.depth.data)
             marques = regle.mesurer(pleine, carte) if regle else []
+            vus = detections(r_det)
+            if a.taille:
+                ech = etalonner_taille(vus, carte, optique[0][1, 1], a.taille,
+                                       img.shape[0], regle.echelle if regle else a.echelle)
+                if regle:
+                    regle.echelle = ech
+                else:
+                    a.echelle = ech
             carte = carte * (regle.echelle if regle else a.echelle)
 
             obst = secteurs(carte, a.seuil)
-            vus = detections(r_det)
             for q in vus:
                 q['m'] = distance_boite(carte, q['xyxy'])
             pers = [q for q in vus if q['personne'] and q['id'] >= 0]
@@ -1058,12 +1106,18 @@ def main():
 
             if rr:
                 montrer(rr, fin - t0, pleine, carte, vus, cible_id, obst, marques, ligne, a.seuil,
-                        tele.etat())
+                        tele.etat(), largeur)
 
             if a.apercu and fin - t_apercu >= 1.0:
                 t_apercu = fin
                 info = f"{ligne['fps']} fps {ligne['traitement_ms']:.0f} ms"
                 cv2.imwrite(a.apercu, apercu(img, carte, pers, cible_id, obst, etat, info))
+
+            if a.captures and fin - t_capture >= 2.0:
+                t_capture, n_capture = fin, n_capture + 1
+                cv2.imwrite(os.path.join(a.captures, f'hud_{n_capture:03d}.jpg'),
+                            osd(pleine, vus, cible_id, obst, marques, ligne, tele.etat(),
+                                largeur))
     finally:
         src.fermer()
         pool.shutdown()
